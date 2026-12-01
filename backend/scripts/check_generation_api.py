@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import engine, get_db
 from app.main import app
-from app.models import AuthSession, Business, Campaign, GeneratedContent, Membership, User
+from app.models import AccountActionToken, AuthRateLimitBucket, AuthSession, Business, Campaign, GeneratedContent, Membership, User
 from app.providers.gemini import get_text_provider
 from app.schemas.generation import TextPackage
 from scripts.diagnostic_auth import owner_client
@@ -30,7 +30,8 @@ class FakeProvider:
 
 def row_counts(connection):
     return tuple(connection.execute(select(func.count()).select_from(model)).scalar()
-                 for model in (User, AuthSession, Business, Membership, Campaign, GeneratedContent))
+                 for model in (User, AuthSession, AccountActionToken, AuthRateLimitBucket,
+                               Business, Membership, Campaign, GeneratedContent))
 
 
 def check_api(live=False):

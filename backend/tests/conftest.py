@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import smtplib
 
 import pytest
 from alembic.config import Config
@@ -39,13 +40,14 @@ def pytest_configure(config):
 
 
 @pytest.fixture(autouse=True)
-def prevent_live_ai_calls(monkeypatch):
+def prevent_live_external_calls(monkeypatch):
     from google import genai
 
     def blocked(*args, **kwargs):
-        raise AssertionError("Live Gemini clients are forbidden in automated tests")
+        raise AssertionError("Live Gemini and SMTP clients are forbidden in automated tests")
 
     monkeypatch.setattr(genai, "Client", blocked)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", blocked)
 
 
 class FakeTextProvider:

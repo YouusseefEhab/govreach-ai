@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from sqlalchemy.exc import SQLAlchemyError
@@ -10,11 +10,14 @@ from app.api.dependencies.auth import (
     SESSION_COOKIE_NAME,
     CurrentSession,
     DatabaseSession,
+    require_account_origin,
     require_csrf,
     require_login_origin,
 )
-from app.core.config import settings
-from app.schemas.auth import LoginRequest, SessionRead, UserRead
+from app.core.config import AuthRateLimit, settings
+from app.schemas.auth import AccountActionConfirmation, AccountEmailRequest, AccountRequestAccepted, LoginRequest, SessionRead, UserRead
+from app.services import accounts, rate_limit
+from app.services.account_mail import AccountMailer, AccountPurpose, MailUnavailable, get_account_mailer
 from app.services.auth import AuthContext, InvalidCredentials, InvalidSession, refresh_session, revoke_session, start_session
 
 
@@ -30,7 +33,13 @@ class AuthRoute(APIRoute):
                 raise HTTPException(422, "Invalid authentication request.", headers=no_store) from None
             except InvalidSession:
                 raise HTTPException(401, "Authentication required.", headers=no_store) from None
-            except SQLAlchemyError:
+            except accounts.InvalidAccountToken:
+                raise HTTPException(400, "Invalid or expired account link.", headers=no_store) from None
+            except rate_limit.RateLimitExceeded as error:
+                raise HTTPException(429, "Too many attempts. Try again later.", headers={
+                    **no_store, "Retry-After": str(error.retry_after),
+                }) from None
+            except (SQLAlchemyError, rate_limit.RateLimitUnavailable, MailUnavailable):
                 raise HTTPException(503, "Authentication unavailable.", headers=no_store) from None
             except StarletteHTTPException as error:
                 error.headers = {**(error.headers or {}), **no_store}
@@ -43,6 +52,20 @@ class AuthRoute(APIRoute):
 
 router = APIRouter(prefix="/auth", tags=["Authentication"], route_class=AuthRoute)
 _cookie_flags = {"path": "/", "secure": True, "httponly": True, "samesite": "lax"}
+_account_errors = {403: {"description": "Account request not allowed"}, 415: {"description": "JSON required"},
+                   429: {"description": "Too many attempts"}, 503: {"description": "Authentication unavailable"}}
+_confirm_errors = {**_account_errors, 400: {"description": "Invalid or expired account link"}}
+_account_origin = Depends(require_account_origin)
+Mailer = Annotated[AccountMailer, Depends(get_account_mailer)]
+
+
+def _limit(db: DatabaseSession, request: Request, operation: str, email: str, policy: AuthRateLimit) -> None:
+    rate_limit.enforce(db, operation, request.client.host if request.client else None, email, policy)
+
+
+def _require_pilot_registration() -> None:
+    if not settings.auth_registration_enabled or not settings.auth_pilot_emails:
+        raise HTTPException(403, "Registration is closed.")
 
 
 @router.post(
@@ -50,9 +73,10 @@ _cookie_flags = {"path": "/", "secure": True, "httponly": True, "samesite": "lax
     description="Sign in over HTTPS. Supply the trusted Origin and X-MarketPilot-Login: 1. The response sets a session cookie.",
     responses={401: {"description": "Invalid credentials"}, 403: {"description": "Untrusted login request"},
                415: {"description": "JSON required"}, 422: {"description": "Invalid authentication request"},
-               503: {"description": "Authentication unavailable"}},
+               429: {"description": "Too many attempts"}, 503: {"description": "Authentication unavailable"}},
 )
-def login(data: LoginRequest, db: DatabaseSession, response: Response):
+def login(data: LoginRequest, db: DatabaseSession, response: Response, request: Request):
+    _limit(db, request, "login", data.email, settings.auth_login_limit)
     try:
         token, session = start_session(db, data.email, data.password.get_secret_value())
     except InvalidCredentials:
@@ -84,3 +108,61 @@ def logout(session: Annotated[AuthContext, Depends(require_csrf)], db: DatabaseS
     response = Response(status_code=204)
     response.delete_cookie(SESSION_COOKIE_NAME, **_cookie_flags)
     return response
+
+
+@router.post(
+    "/register", status_code=202, response_model=AccountRequestAccepted,
+    dependencies=[_account_origin, Depends(_require_pilot_registration)], responses=_account_errors,
+    description="Request a closed-pilot account. Eligible addresses receive a link to set a password and verify the mailbox.",
+)
+def register(data: AccountEmailRequest, db: DatabaseSession, request: Request, tasks: BackgroundTasks, mailer: Mailer):
+    _limit(db, request, "register", data.email, settings.auth_registration_limit)
+    tasks.add_task(accounts.prepare_and_send, db.get_bind(), mailer, data.email, "verify_email", registration=True)
+    return AccountRequestAccepted()
+
+
+def _request_link(
+    data: AccountEmailRequest, db: DatabaseSession, request: Request, tasks: BackgroundTasks, mailer: Mailer,
+    purpose: AccountPurpose, policy: AuthRateLimit,
+) -> AccountRequestAccepted:
+    _limit(db, request, f"{purpose}:request", data.email, policy)
+    tasks.add_task(accounts.prepare_and_send, db.get_bind(), mailer, data.email, purpose)
+    return AccountRequestAccepted()
+
+
+@router.post(
+    "/verification/request", status_code=202, response_model=AccountRequestAccepted,
+    dependencies=[_account_origin], responses=_account_errors,
+)
+def request_verification(
+    data: AccountEmailRequest, db: DatabaseSession, request: Request, tasks: BackgroundTasks, mailer: Mailer,
+):
+    return _request_link(data, db, request, tasks, mailer, "verify_email", settings.auth_verification_limit)
+
+
+@router.post(
+    "/password-reset/request", status_code=202, response_model=AccountRequestAccepted,
+    dependencies=[_account_origin], responses=_account_errors,
+)
+def request_password_reset(
+    data: AccountEmailRequest, db: DatabaseSession, request: Request, tasks: BackgroundTasks, mailer: Mailer,
+):
+    return _request_link(data, db, request, tasks, mailer, "reset_password", settings.auth_recovery_limit)
+
+
+def _confirm_link(
+    data: AccountActionConfirmation, db: DatabaseSession, request: Request, purpose: AccountPurpose, policy: AuthRateLimit,
+) -> Response:
+    _limit(db, request, f"{purpose}:confirm", data.email, policy)
+    accounts.confirm_action(db, data.email, data.token.get_secret_value(), data.password.get_secret_value(), purpose)
+    return Response(status_code=204)
+
+
+@router.post("/verification/confirm", status_code=204, dependencies=[_account_origin], responses=_confirm_errors)
+def confirm_verification(data: AccountActionConfirmation, db: DatabaseSession, request: Request):
+    return _confirm_link(data, db, request, "verify_email", settings.auth_verification_limit)
+
+
+@router.post("/password-reset/confirm", status_code=204, dependencies=[_account_origin], responses=_confirm_errors)
+def confirm_password_reset(data: AccountActionConfirmation, db: DatabaseSession, request: Request):
+    return _confirm_link(data, db, request, "reset_password", settings.auth_recovery_limit)

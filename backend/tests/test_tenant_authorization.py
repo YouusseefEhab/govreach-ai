@@ -56,7 +56,9 @@ def actors(security_engine, monkeypatch):
             email = f"{role}@example.test"
             with Session(security_engine) as db, db.begin():
                 user_ids[role], password = seed_user(db, email)
-            client = clients[role] = stack.enter_context(TestClient(app, base_url=DIAGNOSTIC_ORIGIN))
+            client = clients[role] = stack.enter_context(
+                TestClient(app, base_url=DIAGNOSTIC_ORIGIN, client=("127.0.0.1", 50000))
+            )
             sign_in(client, email, password)
             if role in {"owner", "outsider"}:
                 response = client.post(BUSINESSES, json={"display_name": f"{role} shop"})

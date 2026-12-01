@@ -10,6 +10,7 @@ from app.core.config import settings
 from app.core.security import hash_password
 from app.main import app
 from app.models import User
+from app.services import auth
 
 
 DIAGNOSTIC_ORIGIN = "https://marketpilot-diagnostic.test"
@@ -17,7 +18,8 @@ DIAGNOSTIC_ORIGIN = "https://marketpilot-diagnostic.test"
 
 def seed_user(db, email):
     password = token_urlsafe(32)
-    user = User(email=email, email_normalized=email.casefold(), password_hash=hash_password(password))
+    user = User(email=email, email_normalized=email.casefold(), password_hash=hash_password(password),
+                email_verified_at=auth.utc_now())
     db.add(user)
     db.flush()
     return user.id, password
@@ -40,7 +42,7 @@ def owner_client(session_factory):
         email = f"diagnostic-{uuid4().hex}@example.test"
         with session_factory() as db, db.begin():
             _, password = seed_user(db, email)
-        with TestClient(app, base_url=DIAGNOSTIC_ORIGIN) as client:
+        with TestClient(app, base_url=DIAGNOSTIC_ORIGIN, client=("127.0.0.1", 50000)) as client:
             sign_in(client, email, password)
             response = client.post("/api/v1/businesses", json={"display_name": "Isolated test business"})
             assert response.status_code == 201, "Diagnostic business creation failed"

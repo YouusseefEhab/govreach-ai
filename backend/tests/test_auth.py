@@ -60,14 +60,15 @@ def auth_client(auth_engine, clock, monkeypatch):
 
     monkeypatch.setattr(settings, "auth_trusted_origin", ORIGIN)
     monkeypatch.setitem(app.dependency_overrides, get_db, test_db)
-    with TestClient(app, base_url=ORIGIN) as client:
+    with TestClient(app, base_url=ORIGIN, client=("127.0.0.1", 50000)) as client:
         yield client
 
 
 @pytest.fixture
 def user_id(auth_engine):
     with Session(auth_engine) as db, db.begin():
-        user = User(email=EMAIL, email_normalized=EMAIL.casefold(), password_hash=hash_password(PASSWORD))
+        user = User(email=EMAIL, email_normalized=EMAIL.casefold(), password_hash=hash_password(PASSWORD),
+                    email_verified_at=auth.utc_now())
         db.add(user)
         db.flush()
         return user.id
@@ -87,7 +88,8 @@ def test_auth_migration_preserves_users_and_enforces_storage_constraints(auth_mi
     config, engine = auth_migration_db
     command.upgrade(config, "e4d8cf106a72")
     with Session(engine) as db, db.begin():
-        user = User(email=EMAIL, email_normalized=EMAIL.casefold(), password_hash=hash_password(PASSWORD))
+        user = User(email=EMAIL, email_normalized=EMAIL.casefold(), password_hash=hash_password(PASSWORD),
+                    email_verified_at=auth.utc_now())
         db.add(user)
         db.flush()
         existing_id = user.id
@@ -144,7 +146,9 @@ def test_login_cookie_digest_me_and_logout(auth_client, auth_engine, user_id):
     assert response.headers["cache-control"] == "no-store"
     body = response.json()
     assert set(body) == {"user", "csrf_token"}
-    assert body["user"] == {"id": str(user_id), "email": EMAIL, "email_verified_at": None}
+    assert set(body["user"]) == {"id", "email", "email_verified_at"}
+    assert body["user"]["id"] == str(user_id) and body["user"]["email"] == EMAIL
+    assert body["user"]["email_verified_at"] is not None
     cookie = response.cookies[SESSION_COOKIE_NAME]
     assert cookie not in response.text
     flags = response.headers["set-cookie"].lower()
@@ -320,7 +324,10 @@ def test_login_rechecks_the_password_before_creating_the_session(auth_client, au
 def test_auth_openapi_is_scoped_to_the_new_routes(auth_client):
     schema = auth_client.get("/openapi.json").json()
     paths = schema["paths"]
-    assert {path for path in paths if path.startswith(AUTH)} == {f"{AUTH}/{name}" for name in ("login", "me", "logout")}
+    assert {path for path in paths if path.startswith(AUTH)} == {
+        f"{AUTH}/{name}" for name in ("login", "me", "logout", "register", "verification/request",
+                                      "verification/confirm", "password-reset/request", "password-reset/confirm")
+    }
     assert schema["components"]["securitySchemes"]["MarketPilotSession"] == {
         "type": "apiKey", "in": "cookie", "name": SESSION_COOKIE_NAME,
     }

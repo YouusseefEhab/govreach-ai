@@ -142,9 +142,9 @@ prove server cancellation; inspect saved history before submitting again.
 
 ### Authentication and tenant access
 
-**Keep this intermediate build private.** Account provisioning is limited to
-test fixtures and rollback-only diagnostics. Public provisioning, verification,
-recovery, and login and generation rate limits remain deferred.
+**Keep this intermediate build private.** Closed-pilot registration defaults to
+off in every environment. The account API supports verification and recovery.
+The frontend authentication flow and generation rate limits remain deferred.
 
 For isolated auth testing, set `AUTH_TRUSTED_ORIGIN` to the exact HTTPS origin
 serving the API client, such as `https://localhost:8443`, without a trailing
@@ -166,6 +166,71 @@ limits. The browser keeps the session credential in the cookie. A future UI
 should keep the CSRF token in memory. Keep cookies, auth headers, and login
 bodies out of proxy logs and tracing. Routine cleanup of expired and revoked
 session rows is deferred.
+
+#### Closed-pilot account lifecycle
+
+These endpoints require HTTPS, the exact trusted `Origin`, JSON, and
+`X-MarketPilot-Account: 1`. An emailed token authorizes confirmation without a
+signed-in session. The existing CSRF header is required for session-authenticated
+writes, including logout.
+
+| POST endpoint under `/api/v1/auth` | JSON fields | Result |
+| --- | --- | --- |
+| `/register` | `email` | `403` while registration is closed. An eligible address receives a verification link when the pilot is enabled. |
+| `/verification/request` | `email` | Generic `202` for eligible, ineligible, and unknown addresses. |
+| `/verification/confirm` | `email`, `token`, `password` | Verifies the mailbox and sets the first usable password. Returns `204`. |
+| `/password-reset/request` | `email` | Generic `202`. Only active, verified accounts receive a reset link. |
+| `/password-reset/confirm` | `email`, `token`, `password` | Sets the new password, revokes all sessions, and returns `204`. |
+
+Keep `AUTH_REGISTRATION_ENABLED=false` until the rollout is approved. Enabling
+the pilot also requires a nonempty `AUTH_PILOT_EMAILS` JSON array of explicitly
+invited addresses. Registration accepts an email address only. The mailbox
+holder sets the password during verification. Existing unverified accounts and
+their sessions cannot sign in or use private APIs until mailbox verification.
+Use bare ASCII addresses with a dot-atom local part and a multi-label DNS
+domain. Allowlist entries containing whitespace, Unicode, display names, quoted
+local parts, multiple mailboxes, or duplicate normalized addresses fail
+configuration validation. Account lookup and uniqueness remain
+case-insensitive. The app cannot enroll separate mailboxes that differ only
+by case, even if a mail provider distinguishes them. Enrollment sends to the
+exact approved spelling. Verification resends and password resets send to the
+exact stored mailbox. Unsupported or inconsistent stored addresses require
+operator correction before links can be sent.
+New passwords must be 15 to 128 characters and pass a small built-in common
+password check. Passwords are hashed with Argon2id.
+
+Configure `AUTH_SMTP` through secret configuration as a JSON object containing
+`host`, `sender`, `username`, `password`, and optionally `port` (default `465`).
+The adapter requires authenticated SMTP over TLS. A request for email delivery
+returns `503` when mail configuration is absent. Delivery uses an in-process
+background task. After a delivery failure or worker restart, request a new link.
+Verification and reset links default to 30 and 15 minutes respectively, controlled
+by `AUTH_VERIFICATION_TTL_SECONDS` and `AUTH_RESET_TTL_SECONDS`. Link fragments
+carry the token and email for the Phase 2A.6 pages. Keep fragments, passwords, and
+request bodies out of frontend telemetry and logs. Confirm SMTP and the client
+flow before enabling registration.
+
+Confirmation first checks the submitted link without row locks. For an
+eligible link, it locks the user before the token, rechecks account eligibility
+and token validity, and consumes the token, changes the password, and revokes
+sessions in one transaction.
+
+The API uses atomic PostgreSQL counters shared by all workers. Set
+`AUTH_LOGIN_LIMIT`, `AUTH_REGISTRATION_LIMIT`, `AUTH_VERIFICATION_LIMIT`, or
+`AUTH_RECOVERY_LIMIT` as JSON objects with `window_seconds`, `per_ip`, and
+`per_account`. Defaults are a 900-second window with respective IP/account
+limits of 30/8, 10/3, 20/5, and 20/5. Request and confirmation use separate
+buckets. Limits apply before account processing and return `429` with
+`Retry-After`. An unavailable counter store fails closed with `503`.
+
+The application uses only the ASGI client IP. At ingress, strip incoming
+forwarding headers and set the trusted forwarding values. Configure Uvicorn's
+`--forwarded-allow-ips` for the explicit proxy addresses and block direct traffic
+to the app server. For direct TLS without a proxy, use `--no-proxy-headers`.
+Schedule retention cleanup of expired rows in `auth_rate_limit_buckets`
+(epoch seconds) and `account_action_tokens` (UTC timestamp). Fixed-window rate
+limits can allow bursts across window boundaries. Redis is unnecessary for this
+limiter.
 
 | Method | Endpoint | Access |
 | --- | --- | --- |
@@ -192,7 +257,8 @@ rechecks access before saving. Revocation can block persistence, while a request
 already sent to the provider can still consume quota. Before deploying, replace
 all Phase 1 API workers and block access to their old ingress paths. An older
 binary exposes unscoped routes and must stay behind a private boundary during
-rollback. Phase 2A.4 uses the existing Alembic head `a2159d38e4c6`.
+rollback. Phase 2A.5 adds Alembic revision `d7b43a09f3ce` for account tokens and
+shared authentication rate limits.
 
 ## Verification
 

@@ -11,7 +11,7 @@ from sqlalchemy import case, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.security import hash_password, password_needs_rehash, verify_password
+from app.core.security import hash_password, normalize_email, password_needs_rehash, verify_password
 from app.models import AuthSession, User
 
 
@@ -24,6 +24,7 @@ class SessionFailure(StrEnum):
     UNKNOWN = "unknown"
     EXPIRED = "expired"
     DISABLED = "disabled"
+    UNVERIFIED = "unverified"
     REVOKED = "revoked"
     CHANGED = "changed"
 
@@ -50,7 +51,7 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _as_utc(value: datetime) -> datetime:
+def as_utc(value: datetime) -> datetime:
     # SQLite returns naive values for DateTime(timezone=True). Session timestamps are written in UTC.
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
@@ -58,12 +59,12 @@ def _as_utc(value: datetime) -> datetime:
 def _context(session: AuthSession, user: User, token: str) -> AuthContext:
     # Both the cookie and the per-session seed are required to derive the CSRF proof.
     csrf_token = hmac.digest(token.encode("ascii"), session.csrf_seed, "sha256").hex()
-    return AuthContext(session.id, user, _as_utc(session.absolute_expires_at), csrf_token)
+    return AuthContext(session.id, user, as_utc(session.absolute_expires_at), csrf_token)
 
 
 def start_session(db: Session, email: str, password: str) -> tuple[str, AuthContext]:
     candidate = db.execute(
-        select(User.id, User.password_hash).where(User.email_normalized == email.strip().casefold())
+        select(User.id, User.password_hash).where(User.email_normalized == normalize_email(email))
     ).one_or_none()
     stored_hash = candidate.password_hash if candidate is not None else None
     if not verify_password(password, stored_hash) or candidate is None:
@@ -74,7 +75,8 @@ def start_session(db: Session, email: str, password: str) -> tuple[str, AuthCont
     user = db.scalar(
         select(User).where(User.id == candidate.id).with_for_update().execution_options(populate_existing=True)
     )
-    if user is None or user.disabled_at is not None or user.password_hash != stored_hash:
+    if (user is None or user.disabled_at is not None or user.email_verified_at is None
+            or user.password_hash != stored_hash):
         raise InvalidCredentials
     if new_hash is not None:
         user.password_hash = new_hash
@@ -111,8 +113,7 @@ def resolve_session(db: Session, token: str | None) -> AuthContext:
         raise InvalidSession(SessionFailure.UNKNOWN)
 
     session, user = row
-    if user.disabled_at is not None:
-        raise InvalidSession(SessionFailure.DISABLED)
+    _require_active_user(user.disabled_at, user.email_verified_at)
     _require_live_session(session)
     return _context(session, user, token)
 
@@ -120,15 +121,24 @@ def resolve_session(db: Session, token: str | None) -> AuthContext:
 def _require_live_session(session: AuthSession) -> None:
     if session.revoked_at is not None:
         raise InvalidSession(SessionFailure.REVOKED)
-    if utc_now() >= min(_as_utc(session.idle_expires_at), _as_utc(session.absolute_expires_at)):
+    if utc_now() >= min(as_utc(session.idle_expires_at), as_utc(session.absolute_expires_at)):
         raise InvalidSession(SessionFailure.EXPIRED)
+
+
+def _require_active_user(disabled_at: datetime | None, verified_at: datetime | None) -> None:
+    if disabled_at is not None:
+        raise InvalidSession(SessionFailure.DISABLED)
+    if verified_at is None:
+        raise InvalidSession(SessionFailure.UNVERIFIED)
 
 
 def lock_live_session(db: Session, user_id: UUID, session_id: UUID, *, exclusive=False) -> AuthSession:
     # Protect the user and session until the caller commits or rolls back its write.
-    user = db.scalar(select(User.id).where(User.id == user_id, User.disabled_at.is_(None)).with_for_update(read=True))
+    user = db.execute(select(User.disabled_at, User.email_verified_at).where(User.id == user_id)
+                      .with_for_update(read=True)).one_or_none()
     if user is None:
         raise InvalidSession(SessionFailure.DISABLED)
+    _require_active_user(*user)
     session = db.scalar(
         select(AuthSession).where(AuthSession.id == session_id, AuthSession.user_id == user_id)
         .with_for_update(read=not exclusive).execution_options(populate_existing=True)
@@ -142,15 +152,14 @@ def lock_live_session(db: Session, user_id: UUID, session_id: UUID, *, exclusive
 def recheck_locked_session(db: Session, user_id: UUID, session_id: UUID) -> None:
     """Recheck after resource lock waits while the earlier user/session locks are still held."""
     row = db.execute(
-        select(AuthSession, User.disabled_at).join(User, User.id == AuthSession.user_id)
+        select(AuthSession, User.disabled_at, User.email_verified_at).join(User, User.id == AuthSession.user_id)
         .where(AuthSession.id == session_id, AuthSession.user_id == user_id)
         .execution_options(populate_existing=True)
     ).one_or_none()
     if row is None:
         raise InvalidSession(SessionFailure.UNKNOWN)
-    session, disabled_at = row
-    if disabled_at is not None:
-        raise InvalidSession(SessionFailure.DISABLED)
+    session, disabled_at, verified_at = row
+    _require_active_user(disabled_at, verified_at)
     # Sample wall time after the read and all row-lock waits.
     _require_live_session(session)
 
@@ -164,7 +173,8 @@ def _write_live_session(db: Session, session: AuthContext, now: datetime, **valu
             AuthSession.revoked_at.is_(None),
             AuthSession.idle_expires_at > now,
             AuthSession.absolute_expires_at > now,
-            select(User.id).where(User.id == AuthSession.user_id, User.disabled_at.is_(None)).exists(),
+            select(User.id).where(User.id == AuthSession.user_id, User.disabled_at.is_(None),
+                                  User.email_verified_at.is_not(None)).exists(),
         )
         .values(**values)
         .returning(AuthSession.id)
@@ -178,7 +188,7 @@ def _write_live_session(db: Session, session: AuthContext, now: datetime, **valu
 def refresh_session(db: Session, session: AuthContext) -> None:
     locked_session = lock_live_session(db, session.user.id, session.session_id, exclusive=True)
     now = utc_now()
-    idle_until = min(now + timedelta(seconds=settings.auth_idle_timeout_seconds), _as_utc(locked_session.absolute_expires_at))
+    idle_until = min(now + timedelta(seconds=settings.auth_idle_timeout_seconds), as_utc(locked_session.absolute_expires_at))
     _write_live_session(db, session, now, idle_expires_at=case(
         (AuthSession.idle_expires_at < idle_until, idle_until),
         else_=AuthSession.idle_expires_at,

@@ -43,6 +43,19 @@ def require_login_origin(
         raise HTTPException(415, "Login requires JSON.")
 
 
+def require_account_origin(
+    request: Request,
+    origin: Annotated[str | None, Header()] = None,
+    account_header: Annotated[str | None, Header(alias="X-MarketPilot-Account")] = None,
+) -> None:
+    _require_trusted_origin(request, origin)
+    if account_header != "1" or len(request.headers.getlist("X-MarketPilot-Account")) != 1:
+        raise HTTPException(403, "Account request header is required.")
+    content_types = request.headers.getlist("content-type")
+    if len(content_types) != 1 or content_types[0].partition(";")[0].strip().lower() != "application/json":
+        raise HTTPException(415, "Account requests require JSON.")
+
+
 def get_current_session(
     request: Request,
     db: DatabaseSession,
