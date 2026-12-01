@@ -1,111 +1,141 @@
 import type {
-  Campaign,
-  CampaignCreate,
-  CampaignUpdate,
-  ContentUpdate,
-  GeneratedContent,
-  SavedTextGeneration,
-  TextGenerationRequest,
+  AccountConfirmation, AccountRequest, Business, Campaign, CampaignCreate, CampaignUpdate,
+  ContentUpdate, GeneratedContent, SavedTextGeneration, Session, TextGenerationRequest,
 } from '../types/api'
 
-export const API_BASE_URL: string =
-  import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000'
+const v1 = '/api/v1'
+const auth = v1 + '/auth'
+
+type ErrorKind = 'invalid-csrf' | 'business-access-denied'
 
 export class ApiError extends Error {
-  status: number
-  constructor(status: number, detail: string) {
-    super(detail)
-    this.status = status
+  readonly status: number
+  readonly retryAfter: number | null
+  readonly kind?: ErrorKind
+  constructor(status: number, retryAfter: number | null = null, kind?: ErrorKind) {
+    super(`API request failed (${status})`)
     this.name = 'ApiError'
+    this.status = status
+    this.retryAfter = retryAfter
+    this.kind = kind
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+async function request<T>(
+  path: string,
+  init: RequestInit,
+  onError?: (error: ApiError) => void,
+): Promise<T> {
+  if (typeof window !== 'undefined' && window.location.protocol !== 'https:') {
+    throw new ApiError(403)
+  }
+  const response = await fetch(path, {
     ...init,
+    credentials: 'same-origin',
+    redirect: 'error',
+    cache: 'no-store',
+    referrerPolicy: 'no-referrer',
   })
-  if (!res.ok) {
-    let detail = `Request failed (${res.status})`
-    try {
-      const body = await res.json()
-      if (body?.detail) {
-        detail =
-          typeof body.detail === 'string'
-            ? body.detail
-            : JSON.stringify(body.detail)
-      }
-    } catch {
-      /* non-JSON error body */
+  if (!response.ok) {
+    const value = response.headers.get('Retry-After')
+    const seconds = value && /^\d+$/.test(value) ? Number(value) : null
+    let kind: ErrorKind | undefined
+    if (response.status === 403) {
+      const body = await response.json().catch(() => null)
+      if (body?.detail === 'Invalid CSRF token.') kind = 'invalid-csrf'
     }
-    throw new ApiError(res.status, detail)
+    if (response.status === 404 && response.headers.get('X-MarketPilot-Error') === 'business_access_denied') {
+      kind = 'business-access-denied'
+    }
+    const error = new ApiError(response.status, Number.isSafeInteger(seconds) ? seconds : null, kind)
+    onError?.(error)
+    if (response.status !== 403) await response.text().catch(() => {})
+    throw error
   }
-  if (res.status === 204) return undefined as T
-  return (await res.json()) as T
+  return response.status === 204 ? undefined as T : await response.json() as T
 }
 
-export function checkHealth(): Promise<{ status: string }> {
-  return request('/health')
+function json(method: string, data: unknown, headers?: HeadersInit): RequestInit {
+  const result = new Headers(headers)
+  result.set('Content-Type', 'application/json')
+  return { method, headers: result, body: JSON.stringify(data) }
 }
 
-export function listCampaigns(skip = 0, limit = 20): Promise<Campaign[]> {
-  return request(`/api/v1/campaigns?skip=${skip}&limit=${limit}`)
+export const publicApi = {
+  health: (signal?: AbortSignal) => request<{ status: string }>('/health', { signal }),
+  me: (signal?: AbortSignal) => request<Session>(auth + '/me', { signal }),
+  login: (email: string, password: string) =>
+    request<Session>(auth + '/login', json('POST', { email, password }, { 'X-MarketPilot-Login': '1' })),
+  capabilities: (signal?: AbortSignal) =>
+    request<{ registration_enabled: boolean }>(auth + '/capabilities', { signal }),
+  requestLink: (action: AccountRequest, email: string) =>
+    request<void>(`${auth}/${action}`, json('POST', { email }, { 'X-MarketPilot-Account': '1' })),
+  confirmLink: (action: AccountConfirmation, email: string, token: string, password: string) =>
+    request<void>(`${auth}/${action}`, json('POST', { email, token, password }, { 'X-MarketPilot-Account': '1' })),
 }
 
-export function getCampaign(id: number): Promise<Campaign> {
-  return request(`/api/v1/campaigns/${id}`)
+export function logoutSession(csrf: string) {
+  return request<void>(auth + '/logout', { method: 'POST', headers: { 'X-CSRF-Token': csrf } })
 }
 
-export function createCampaign(data: CampaignCreate): Promise<Campaign> {
-  return request('/api/v1/campaigns', {
-    method: 'POST',
-    body: JSON.stringify(data),
-  })
+interface SessionAccess {
+  csrf: string
+  current: () => boolean
+  expired: () => void
+  csrfRejected: () => void
 }
 
-export function updateCampaign(id: number, data: CampaignUpdate): Promise<Campaign> {
-  return request(`/api/v1/campaigns/${id}`, {
-    method: 'PATCH',
-    body: JSON.stringify(data),
-  })
+export function sessionApi(access: SessionAccess) {
+  async function send<T>(
+    path: string, init: RequestInit = {}, business?: { id: string; current: () => boolean; denied?: () => void },
+  ): Promise<T> {
+    const current = () => access.current() && (!business || business.current())
+    if (!current()) throw new ApiError(401)
+    const headers = new Headers(init.headers)
+    if (business) headers.set('X-Business-ID', business.id)
+    if (init.method && init.method !== 'GET') headers.set('X-CSRF-Token', access.csrf)
+    const data = await request<T>(v1 + path, { ...init, headers }, (error) => {
+      if (!current()) return
+      if (error.status === 401) access.expired()
+      if (error.kind === 'invalid-csrf') access.csrfRejected()
+      if (error.kind === 'business-access-denied') business?.denied?.()
+    })
+    if (!current()) throw new ApiError(401)
+    return data
+  }
+
+  return {
+    listBusinesses: (signal?: AbortSignal) => send<Business[]>('/businesses', { signal }),
+    createBusiness: (display_name: string) => send<Business>('/businesses', json('POST', { display_name })),
+    forBusiness(businessId: string, current = () => true, denied?: () => void) {
+      if (!businessId) throw new Error('A verified business is required')
+      const scoped = <T,>(path: string, init?: RequestInit) => send<T>(path, init, { id: businessId, current, denied })
+      return {
+        listCampaigns: (skip = 0, limit = 20, signal?: AbortSignal) =>
+          scoped<Campaign[]>(`/campaigns?skip=${skip}&limit=${limit}`, { signal }),
+        getCampaign: (id: number, signal?: AbortSignal) => scoped<Campaign>(`/campaigns/${id}`, { signal }),
+        createCampaign: (data: CampaignCreate) => scoped<Campaign>('/campaigns', json('POST', data)),
+        updateCampaign: (id: number, data: CampaignUpdate) =>
+          scoped<Campaign>(`/campaigns/${id}`, json('PATCH', data)),
+        deleteCampaign: (id: number) => scoped<void>(`/campaigns/${id}`, { method: 'DELETE' }),
+        generateText: (id: number, data: TextGenerationRequest) =>
+          scoped<SavedTextGeneration>(`/campaigns/${id}/generate-text`, json('POST', data)),
+        listContents: (id: number, skip = 0, limit = 100, signal?: AbortSignal) =>
+          scoped<GeneratedContent[]>(`/campaigns/${id}/contents?skip=${skip}&limit=${limit}`, { signal }),
+        updateContent: (id: number, data: ContentUpdate) =>
+          scoped<GeneratedContent>(`/contents/${id}`, json('PATCH', data)),
+      }
+    },
+  }
 }
 
-export function deleteCampaign(id: number): Promise<void> {
-  return request(`/api/v1/campaigns/${id}`, { method: 'DELETE' })
-}
-
-export function generateText(
-  campaignId: number,
-  data: TextGenerationRequest,
-): Promise<SavedTextGeneration> {
-  return request(`/api/v1/campaigns/${campaignId}/generate-text`, {
-    method: 'POST',
-    body: JSON.stringify(data),
-  })
-}
-
-export function listContents(
-  campaignId: number,
-  skip = 0,
-  limit = 100,
-  signal?: AbortSignal,
-): Promise<GeneratedContent[]> {
-  return request(
-    `/api/v1/campaigns/${campaignId}/contents?skip=${skip}&limit=${limit}`,
-    { signal },
-  )
-}
-
-export function getContent(id: number): Promise<GeneratedContent> {
-  return request(`/api/v1/contents/${id}`)
-}
-
-export function updateContent(
-  id: number,
-  data: ContentUpdate,
-): Promise<GeneratedContent> {
-  return request(`/api/v1/contents/${id}`, {
-    method: 'PATCH',
-    body: JSON.stringify(data),
-  })
+export function apiErrorKey(error: unknown, fallback = 'common.error'): string {
+  if (error instanceof TypeError) return 'auth.network'
+  if (error instanceof ApiError) {
+    if (error.status === 401) return 'auth.expired'
+    if (error.status === 403) return 'auth.forbidden'
+    if (error.status === 429) return error.retryAfter === null ? 'auth.limited' : 'auth.retryAfter'
+    if (error.status === 503) return 'auth.unavailable'
+  }
+  return fallback
 }

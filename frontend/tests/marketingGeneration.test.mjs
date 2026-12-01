@@ -7,12 +7,15 @@ import { MutationObserver, QueryClient, QueryClientProvider, QueryObserver } fro
 import { Children, createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import * as jsxRuntime from 'react/jsx-runtime'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import ts from 'typescript'
 import { createServer } from 'vite'
 
 let vite
-let App
+let CampaignDetail
+let TenantProvider
+let sessionApi
+let ApiNotice
 let LanguageProvider
 let MarketingGenerationForm
 let generateText
@@ -24,12 +27,16 @@ let compiledGeneration
 
 before(async () => {
   vite = await createServer({ server: { middlewareMode: true, ws: false }, appType: 'custom' })
-  App = (await vite.ssrLoadModule('/src/App.tsx')).default
+  CampaignDetail = (await vite.ssrLoadModule('/src/pages/CampaignDetail.tsx')).default
+  TenantProvider = (await vite.ssrLoadModule('/src/hooks/useBusiness.tsx')).TenantProvider
+  ApiNotice = (await vite.ssrLoadModule('/src/components/ApiNotice.tsx')).default
   LanguageProvider = (await vite.ssrLoadModule('/src/hooks/useLanguage.tsx')).LanguageProvider
   MarketingGenerationForm = (await vite.ssrLoadModule('/src/components/MarketingGeneration.tsx')).MarketingGenerationForm
   const api = await vite.ssrLoadModule('/src/services/api.ts')
-  generateText = api.generateText
-  listContents = api.listContents
+  sessionApi = api.sessionApi({
+    csrf: 'synthetic-csrf', current: () => true, expired() {}, csrfRejected() {},
+  })
+  ;({ generateText, listContents } = sessionApi.forBusiness('synthetic-business'))
   ApiError = api.ApiError
   marketingGenerationRequest = (await vite.ssrLoadModule('/src/utils/marketingGeneration.ts')).marketingGenerationRequest
   messages = (await vite.ssrLoadModule('/src/i18n/messages.ts')).messages
@@ -91,7 +98,10 @@ function renderCampaign(id, queryClient) {
   return renderToStaticMarkup(
     createElement(MemoryRouter, { initialEntries: ['/campaigns/' + id] },
       createElement(QueryClientProvider, { client: queryClient },
-        createElement(LanguageProvider, null, createElement(App)))),
+        createElement(LanguageProvider, null,
+          createElement(TenantProvider, { business: { id: 'synthetic-business', role: 'owner' }, api: sessionApi, onDenied() {} },
+            createElement(Routes, null,
+              createElement(Route, { path: '/campaigns/:campaignId', element: createElement(CampaignDetail) })))))),
   )
 }
 
@@ -154,7 +164,9 @@ function generationForm(queryClient, beforeMutate = () => {}) {
       },
     },
     '../hooks/useLanguage': { useLanguage: () => ({ t: (key) => messages.en[key] }) },
-    '../services/api': { ApiError, generateText },
+    '../services/api': { ApiError },
+    '../hooks/useBusiness': { useTenant: () => ({ api: { generateText } }) },
+    './ApiNotice': { default: ApiNotice },
     '../utils/marketingGeneration': { marketingGenerationRequest },
   }
   runInNewContext(compiledGeneration, {
@@ -174,7 +186,9 @@ test('marketing uses an empty JSON body by default and sends a trimmed override 
   const requests = []
   const response = { campaign_id: 7, contents: [content(1, 'english', 'first', '2026-11-21T10:00:00Z')] }
   t.mock.method(globalThis, 'fetch', async (url, init) => {
-    requests.push({ path: new URL(url).pathname, method: init.method, body: init.body })
+    requests.push({ path: new URL(url, 'https://test.example').pathname, method: init.method, body: init.body })
+    assert.equal(init.headers.get('X-Business-ID'), 'synthetic-business')
+    assert.equal(init.headers.get('X-CSRF-Token'), 'synthetic-csrf')
     return Response.json(response, { status: 201 })
   })
 
@@ -193,7 +207,7 @@ test('two same-render submits start one POST and the lock releases after success
   const requests = []
   const saved = { campaign_id: campaign.id, contents: [content(1, 'english', 'first', '2026-11-21T10:00:00Z')] }
   t.mock.method(globalThis, 'fetch', (url, init) => {
-    assert.equal(new URL(url).pathname, '/api/v1/campaigns/7/generate-text')
+    assert.equal(new URL(url, 'https://test.example').pathname, '/api/v1/campaigns/7/generate-text')
     assert.equal(init.method, 'POST')
     assert.equal(init.body, '{}')
     const reply = Promise.withResolvers()
@@ -257,7 +271,7 @@ test('generation aborts an initial history GET and renders the saved draft despi
   let postSignal
   const draft = content(1, 'english', 'first', '2026-11-21T10:00:00Z')
   t.mock.method(globalThis, 'fetch', (input, init) => {
-    const url = new URL(input)
+    const url = new URL(input, 'https://test.example')
     if (init.method === 'POST') {
       assert.equal(url.pathname, '/api/v1/campaigns/7/generate-text')
       postSignal = init.signal
@@ -344,7 +358,7 @@ test('marketing pending, saved, and safe error states are rendered', () => {
   assert.ok(renderForm({ isSuccess: true }).includes(messages.en['marketingGen.saved']))
 
   for (const [status, key] of [[422, 'marketingGen.invalid'], [502, 'marketingGen.rejected']]) {
-    const html = renderForm({ error: new ApiError(status, 'PRIVATE_MARKER') })
+    const html = renderForm({ error: new ApiError(status) })
     assert.match(html, /role="alert"/)
     assert.ok(html.includes(messages.en[key]))
     assert.ok(!html.includes('PRIVATE_MARKER'))

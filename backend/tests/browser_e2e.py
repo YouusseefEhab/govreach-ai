@@ -3,28 +3,38 @@
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from secrets import compare_digest, token_hex
 from threading import Thread
+from uuid import UUID
 
 import pytest
 import uvicorn
 from alembic import command
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from sqlalchemy import delete
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.staticfiles import StaticFiles
 
+from app.api.dependencies.auth import SESSION_COOKIE_NAME
 from app.core.database import get_db
+from app.core.config import settings
+from app.core.security import hash_password
 from app.main import app
+from app.models import Business, Campaign, Membership, User
 from app.providers.gemini import get_text_provider
 from app.providers.text import GenerationError
+from app.services.account_mail import get_account_mailer
+from app.services.auth import resolve_session
 from postgres_integration import TEST_DATABASE, TEST_URL_ENV, require_test_connection
 
 
@@ -42,14 +52,16 @@ class FrontendFiles(StaticFiles):
 
 
 @contextmanager
-def serve_loopback(test_app):
+def serve_loopback(test_app, cert, key, monkeypatch):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        url = f"https://127.0.0.1:{listener.getsockname()[1]}"
+        monkeypatch.setattr(settings, "auth_trusted_origin", url)
         server = uvicorn.Server(uvicorn.Config(
             test_app, lifespan="off", access_log=False, log_level="warning",
-            timeout_graceful_shutdown=5,
+            timeout_graceful_shutdown=5, proxy_headers=False,
+            ssl_certfile=str(cert), ssl_keyfile=str(key),
         ))
         thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()
@@ -62,12 +74,47 @@ def serve_loopback(test_app):
                 raise RuntimeError("The browser test server did not shut down cleanly.")
 
 
+def seed_browser_accounts(engine):
+    password_hash = hash_password("synthetic browser test passphrase")
+    with Session(engine) as db, db.begin():
+        shared = Business(display_name="Shared Bakery")
+        alternate = Business(display_name="Alternate Studio")
+        isolated = Business(display_name="Private Workshop")
+        for name, memberships in (
+            ("owner", [(shared, "owner"), (alternate, "owner")]),
+            ("editor", [(shared, "editor")]),
+            ("viewer", [(shared, "viewer")]),
+            ("other", [(isolated, "owner")]),
+            ("tab-owner", [(shared, "owner"), (alternate, "owner")]),
+            ("tab-replacement", [(isolated, "owner")]),
+            ("revoked-owner", [(shared, "owner"), (alternate, "owner")]),
+            ("verify", []), ("recover", []), ("limits", []),
+        ):
+            email = f"{name}@browser.example.test"
+            user = User(email=email, email_normalized=email, password_hash=password_hash,
+                        email_verified_at=None if name == "verify" else datetime.now(timezone.utc))
+            db.add(user)
+            for business, role in memberships:
+                db.add(Membership(business=business, user=user, role=role))
+        db.add(Campaign(title="Quarantined browser fixture", objective="Unassigned historical campaign",
+                        domain="traffic_safety", language="both", status="draft"))
+
+
 def test_browser_workflows(request, provider, monkeypatch, tmp_path):
     if not request.config.getoption("--postgres-integration"):
         pytest.fail("Use --postgres-integration with the dedicated test database for browser tests.")
     browser_cli = FRONTEND / "node_modules" / "@playwright" / "test" / "cli.js"
     if not browser_cli.is_file():
         pytest.fail("Run npm ci in frontend to install the browser test runner.")
+    openssl = shutil.which(os.environ.get("MARKETPILOT_TEST_OPENSSL", "openssl"))
+    if not openssl:
+        pytest.fail("Set MARKETPILOT_TEST_OPENSSL to the OpenSSL executable for ephemeral browser test TLS.")
+    cert, key = tmp_path / "https.pem", tmp_path / "https.key"
+    subprocess.run([
+        openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+        "-out", str(cert), "-keyout", str(key),
+    ], check=True, capture_output=True, timeout=20)
 
     config, engine = request.getfixturevalue("postgres_migration_db")
     with engine.connect() as connection:
@@ -87,6 +134,21 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
     if fake_dependency is None or fake_dependency() is not provider or provider.provider_name != "fake":
         pytest.fail("Browser tests require the server-side fake text provider.")
     monkeypatch.setitem(app.dependency_overrides, get_db, test_db)
+    messages = []
+
+    class FakeMailer:
+        def send(self, address, purpose, token):
+            messages.append({"email": address, "purpose": purpose, "token": token})
+
+    mailbox = FakeMailer()
+
+    def fake_mail_dependency():
+        return mailbox
+
+    monkeypatch.setitem(app.dependency_overrides, get_account_mailer, fake_mail_dependency)
+    monkeypatch.setattr(settings, "auth_registration_enabled", False)
+    monkeypatch.setattr(settings, "auth_pilot_emails", [])
+    monkeypatch.setattr(settings, "auth_smtp", None)
     original_generate = provider.generate
 
     def generate(instructions, input_data, languages):
@@ -100,12 +162,13 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
 
     monkeypatch.setattr(provider, "generate", generate)
     command.upgrade(config, "head")
+    seed_browser_accounts(engine)
     with engine.connect() as connection:
         revision = MigrationContext.configure(connection).get_current_revision()
         assert revision == ScriptDirectory.from_config(config).get_current_head()
 
     dist = tmp_path / "dist"
-    env = {**os.environ, "VITE_API_BASE_URL": ""}
+    env = {**os.environ}
     env.pop(TEST_URL_ENV, None)
     subprocess.run(
         ["node", "node_modules/vite/bin/vite.js", "build", "--outDir", str(dist), "--no-emptyOutDir"],
@@ -116,32 +179,54 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
 
     async def test_app(scope, receive, send):
         path = scope.get("path", "")
-        if path == "/__e2e/status" or path.startswith("/api/v1/"):
+        if path.startswith(("/__e2e/", "/api/v1/")):
             if (
                 app.dependency_overrides.get(get_text_provider) is not fake_dependency
                 or app.dependency_overrides.get(get_db) is not test_db
+                or app.dependency_overrides.get(get_account_mailer) is not fake_mail_dependency
             ):
                 await JSONResponse({"detail": "Browser test isolation is unavailable"}, status_code=503)(
                     scope, receive, send,
                 )
                 return
-            if path == "/__e2e/status":
-                authorized = compare_digest(Request(scope).headers.get("x-marketpilot-e2e", ""), token)
-                response = JSONResponse({
-                    "database": TEST_DATABASE, "schema": schema, "revision": revision,
-                    "provider": "fake", "provider_calls": len(provider.calls),
-                }) if authorized else JSONResponse({"detail": "Not found"}, status_code=404)
+            if path.startswith("/__e2e/"):
+                req = Request(scope, receive)
+                payload = None
+                if compare_digest(req.headers.get("x-marketpilot-e2e", ""), token):
+                    if path == "/__e2e/status":
+                        payload = {
+                            "database": TEST_DATABASE, "schema": schema, "revision": revision,
+                            "provider": "fake", "provider_calls": len(provider.calls), "mail": "fake",
+                        }
+                    if path == "/__e2e/mail":
+                        payload = [item for item in messages if item["email"] == req.query_params.get("email")]
+                    if path == "/__e2e/revoke-membership" and req.method == "POST":
+                        business_id = UUID((await req.json())["business_id"])
+                        with Session(engine) as db, db.begin():
+                            require_test_connection(db.connection(), schema)
+                            session = resolve_session(db, req.cookies.get(SESSION_COOKIE_NAME))
+                            assert session.user.email == "revoked-owner@browser.example.test"
+                            removed = db.execute(delete(Membership).where(
+                                Membership.user_id == session.user.id, Membership.business_id == business_id,
+                            ))
+                            assert removed.rowcount == 1
+                        payload = {"revoked": True}
+                response = JSONResponse(payload if payload is not None else {"detail": "Not found"},
+                                        status_code=200 if payload is not None else 404,
+                                        headers={"Cache-Control": "no-store"})
                 await response(scope, receive, send)
                 return
+            await app(scope, receive, send)
+        elif path == "/health":
             await app(scope, receive, send)
         else:
             await frontend(scope, receive, send)
 
-    with serve_loopback(test_app) as url:
+    with serve_loopback(test_app, cert, key, monkeypatch) as url:
         subprocess.run(
             ["node", str(browser_cli), "test", "--config", "e2e/playwright.config.mjs",
              "--output", str(tmp_path / "playwright")],
             cwd=FRONTEND,
             env={**env, "MARKETPILOT_E2E_URL": url, "MARKETPILOT_E2E_TOKEN": token},
-            check=True, timeout=150,
+            check=True, timeout=240,
         )

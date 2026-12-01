@@ -113,6 +113,23 @@ export interface ContentUpdate {
   review_status?: ReviewStatus
 }
 
-export interface ApiError {
-  detail: string
+export interface Session {
+  user: { id: string; email: string; email_verified_at: string | null }
+  csrf_token: string
 }
+
+export type MembershipRole = 'owner' | 'editor' | 'viewer'
+
+export interface Business {
+  id: string
+  display_name: string
+  description: string | null
+  website_url: string | null
+  default_locale: string | null
+  created_at: string
+  updated_at: string
+  role: MembershipRole
+}
+
+export type AccountRequest = 'register' | 'verification/request' | 'password-reset/request'
+export type AccountConfirmation = 'verification/confirm' | 'password-reset/confirm'

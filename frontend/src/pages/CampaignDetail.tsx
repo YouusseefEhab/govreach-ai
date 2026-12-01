@@ -1,14 +1,10 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
-import {
-  deleteCampaign,
-  generateText,
-  getCampaign,
-  listContents,
-  updateCampaign,
-} from '../services/api'
 import { useLanguage } from '../hooks/useLanguage'
+import { useTenant } from '../hooks/useBusiness'
+import { ApiError } from '../services/api'
+import ApiNotice from '../components/ApiNotice'
 import StatusBadge from '../components/StatusBadge'
 import ContentPackage from '../components/ContentPackage'
 import CampaignForm from '../components/CampaignForm'
@@ -49,10 +45,11 @@ function groupGenerations(contents: GeneratedContent[]): Generation[] {
 
 function CampaignMetadata({ campaign }: { campaign: Campaign }) {
   const { t } = useLanguage()
+  const { api, canEdit } = useTenant()
   const qc = useQueryClient()
   const [editing, setEditing] = useState(false)
   const update = useMutation({
-    mutationFn: (data: CampaignUpdate) => updateCampaign(campaign.id, data),
+    mutationFn: (data: CampaignUpdate) => api.updateCampaign(campaign.id, data),
     onSuccess: (saved) => {
       qc.setQueryData(['campaign', saved.id], saved)
       setEditing(false)
@@ -61,7 +58,7 @@ function CampaignMetadata({ campaign }: { campaign: Campaign }) {
     },
   })
 
-  if (editing) {
+  if (editing && canEdit) {
     return (
       <CampaignForm
         campaign={campaign}
@@ -96,7 +93,7 @@ function CampaignMetadata({ campaign }: { campaign: Campaign }) {
         </dl>
       )}
       {update.isSuccess && <p className="alert alert-info" role="status">{t('campaign.saved')}</p>}
-      <button
+      {canEdit && <button
         type="button"
         className="btn btn-ghost btn-sm"
         onClick={() => {
@@ -105,7 +102,7 @@ function CampaignMetadata({ campaign }: { campaign: Campaign }) {
         }}
       >
         {t('campaign.edit')}
-      </button>
+      </button>}
     </>
   )
 }
@@ -114,19 +111,20 @@ export default function CampaignDetail() {
   const { campaignId } = useParams()
   const id = Number(campaignId)
   const { t, lang } = useLanguage()
+  const { api, canEdit, isOwner } = useTenant()
   const qc = useQueryClient()
   const navigate = useNavigate()
   const { state } = useLocation()
 
-  const { data: campaign, isLoading: cLoading, isError: cError } = useQuery({
+  const { data: campaign, isLoading: cLoading, isError: cError, error: campaignError } = useQuery({
     queryKey: ['campaign', id],
-    queryFn: () => getCampaign(id),
+    queryFn: ({ signal }) => api.getCampaign(id, signal),
     enabled: !!campaignId,
   })
 
-  const { data: contents, isLoading: ctLoading } = useQuery({
+  const { data: contents, isLoading: ctLoading, isError: ctError, error: contentsError } = useQuery({
     queryKey: ['contents', id],
-    queryFn: ({ signal }) => listContents(id, undefined, undefined, signal),
+    queryFn: ({ signal }) => api.listContents(id, undefined, undefined, signal),
     enabled: !!campaignId,
   })
 
@@ -134,19 +132,18 @@ export default function CampaignDetail() {
   const [tone, setTone] = useState<GenerationTone>('informative')
 
   const gen = useMutation({
-    mutationFn: () => generateText(id, { audience: audience.trim(), tone }),
-    onSuccess: () => {
+    mutationFn: () => api.generateText(id, { audience: audience.trim(), tone }),
+    onSuccess: async () => {
       setAudience('')
-      qc.invalidateQueries({ queryKey: ['contents', id] })
+      const query = { queryKey: ['contents', id], exact: true }
+      await qc.cancelQueries(query)
+      await qc.invalidateQueries(query)
     },
   })
 
   const del = useMutation({
-    mutationFn: () => deleteCampaign(id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['campaigns'] })
-      navigate('/campaigns')
-    },
+    mutationFn: () => api.deleteCampaign(id),
+    onSuccess: () => { void qc.invalidateQueries({ queryKey: ['campaigns'] }) },
   })
 
   const fmt = (iso: string) =>
@@ -171,7 +168,7 @@ export default function CampaignDetail() {
   if (cError || !campaign) {
     return (
       <div className="state">
-        <p className="alert alert-error">{t('common.error')}</p>
+        <ApiNotice error={campaignError} fallback="campaign.errMissing" />
         <Link to="/campaigns" className="btn btn-ghost">
           {t('det.back')}
         </Link>
@@ -204,27 +201,27 @@ export default function CampaignDetail() {
         <div className="card__body">
           <p className="campaign-summary" style={{ color: 'var(--ink-soft)' }}><bdi>{campaign.objective}</bdi></p>
           <CampaignMetadata key={campaign.id} campaign={campaign} />
-          {del.isError && <p className="alert alert-error" role="alert">{t('campaign.errDelete')}</p>}
+          {del.isError && <ApiNotice error={del.error} fallback="campaign.errDelete" />}
           <div className="row between" style={{ marginTop: 16 }}>
             <span className="muted" style={{ fontSize: 13 }}>
               {t('camp.col.created')}: {fmt(campaign.created_at)}
             </span>
-            <button
+            {isOwner && <button
               type="button"
               className="btn btn-danger btn-sm"
               disabled={del.isPending}
               onClick={() => {
-                if (window.confirm(t('det.confirmDelete'))) del.mutate()
+                if (window.confirm(t('det.confirmDelete'))) del.mutate(undefined, { onSuccess: () => navigate('/campaigns') })
               }}
             >
               {t('det.delete')}
-            </button>
+            </button>}
           </div>
         </div>
       </div>
 
       {/* Generate form */}
-      {campaign.campaign_type === 'marketing' ? (
+      {canEdit && (campaign.campaign_type === 'marketing' ? (
         <MarketingGeneration key={campaign.id} campaign={campaign} />
       ) : (
         <div className="card">
@@ -258,11 +255,9 @@ export default function CampaignDetail() {
               </select>
             </div>
 
-            {gen.isError && (
-              <p className="alert alert-error" style={{ marginBottom: 16 }}>
-                {gen.error instanceof Error ? gen.error.message : t('common.error')}
-              </p>
-            )}
+            {gen.isError && <ApiNotice error={gen.error} fallback={
+              gen.error instanceof ApiError && gen.error.status === 422 ? 'auth.invalid' : 'marketingGen.failed'
+            } />}
 
             <div className="form-actions">
               <button
@@ -277,7 +272,7 @@ export default function CampaignDetail() {
             </div>
           </div>
         </div>
-      )}
+      ))}
 
       {/* Drafts */}
       {ctLoading ? (
@@ -285,7 +280,7 @@ export default function CampaignDetail() {
           <span className="spinner" />
           <span>{t('common.loading')}</span>
         </div>
-      ) : generations.length === 0 ? (
+      ) : ctError ? <ApiNotice error={contentsError} /> : generations.length === 0 ? (
         <div className="card">
           <div className="state">
             <p className="muted">{t('det.noContent')}</p>

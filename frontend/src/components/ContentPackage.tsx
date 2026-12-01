@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { GeneratedContent, TextPackage } from '../types/api'
-import { updateContent } from '../services/api'
+import { useTenant } from '../hooks/useBusiness'
+import ApiNotice from './ApiNotice'
 import { useLanguage } from '../hooks/useLanguage'
 import StatusBadge from './StatusBadge'
 
@@ -21,6 +22,7 @@ export default function ContentPackage({
   readOnly?: boolean
 }) {
   const { t } = useLanguage()
+  const { api, canEdit, isOwner } = useTenant()
   const qc = useQueryClient()
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState<TextPackage>(content.content)
@@ -30,7 +32,7 @@ export default function ContentPackage({
 
   const save = useMutation({
     mutationFn: (data: Partial<TextPackage>) =>
-      updateContent(content.id, { content: data }),
+      api.updateContent(content.id, { content: data }),
     onSuccess: () => {
       setEditing(false)
       invalidate()
@@ -39,7 +41,7 @@ export default function ContentPackage({
 
   const review = useMutation({
     mutationFn: (status: 'approved' | 'rejected') =>
-      updateContent(content.id, { review_status: status }),
+      api.updateContent(content.id, { review_status: status }),
     onSuccess: invalidate,
   })
 
@@ -114,10 +116,10 @@ export default function ContentPackage({
         )}
 
         {!readOnly && (save.isError || review.isError) && (
-          <p className="alert alert-error">{t('common.error')}</p>
+          <ApiNotice error={save.error ?? review.error} />
         )}
 
-        {!readOnly &&
+        {!readOnly && canEdit &&
           (editing ? (
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button
@@ -152,7 +154,7 @@ export default function ContentPackage({
                 >
                   {t('det.edit')}
                 </button>
-                <button
+                {isOwner && <><button
                   className="btn btn-sm"
                   type="button"
                   disabled={review.isPending}
@@ -172,7 +174,7 @@ export default function ContentPackage({
                   onClick={() => review.mutate('rejected')}
                 >
                   {t('det.reject')}
-                </button>
+                </button></>}
               </div>
             </div>
           ))}

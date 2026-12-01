@@ -47,6 +47,10 @@ class AccountRequestAccepted(BaseModel):
     detail: str = "If eligible, the address will receive account instructions."
 
 
+class AuthCapabilities(BaseModel):
+    registration_enabled: bool
+
+
 class UserRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

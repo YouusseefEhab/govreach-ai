@@ -1,7 +1,9 @@
 import { useId, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useLanguage } from '../hooks/useLanguage'
-import { ApiError, generateText } from '../services/api'
+import { ApiError } from '../services/api'
+import { useTenant } from '../hooks/useBusiness'
+import ApiNotice from './ApiNotice'
 import type { MarketingCampaign, TextGenerationRequest } from '../types/api'
 import { marketingGenerationRequest } from '../utils/marketingGeneration'
 
@@ -13,7 +15,7 @@ function generationErrorKey(error: Error) {
     case 502: return 'marketingGen.rejected'
     case 503: return 'marketingGen.unavailable'
     case 504: return 'marketingGen.timeout'
-    default: return 'marketingGen.failed'
+    default: return undefined
   }
 }
 
@@ -71,7 +73,7 @@ export function MarketingGenerationForm({
             </span>
           </div>
           {error && (
-            <p className="alert alert-error" role="alert">{t(generationErrorKey(error))}</p>
+            <ApiNotice error={error} statusKey={generationErrorKey(error)} fallback="marketingGen.failed" />
           )}
           <div className="form-actions">
             <button type="submit" className="btn btn-gold" disabled={!canGenerate}>
@@ -92,12 +94,13 @@ export function MarketingGenerationForm({
 }
 
 export default function MarketingGeneration({ campaign }: { campaign: MarketingCampaign }) {
+  const { api } = useTenant()
   const qc = useQueryClient()
   const inFlight = useRef(false)
   const [startError, setStartError] = useState<Error | null>(null)
   const contentsQuery = { queryKey: ['contents', campaign.id], exact: true }
   const generation = useMutation({
-    mutationFn: (data: TextGenerationRequest) => generateText(campaign.id, data),
+    mutationFn: (data: TextGenerationRequest) => api.generateText(campaign.id, data),
     onSuccess: async () => {
       await qc.cancelQueries(contentsQuery)
       await qc.invalidateQueries(contentsQuery)

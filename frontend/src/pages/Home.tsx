@@ -1,13 +1,15 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { checkHealth } from '../services/api'
+import { publicApi } from '../services/api'
+import { useAuth } from '../hooks/useAuth'
 import { useLanguage } from '../hooks/useLanguage'
 
 export default function Home() {
   const { t } = useLanguage()
+  const { state } = useAuth()
   const { data, isLoading, isError } = useQuery({
     queryKey: ['health'],
-    queryFn: checkHealth,
+    queryFn: ({ signal }) => publicApi.health(signal),
   })
   const healthy = !isLoading && !isError && data?.status === 'healthy'
   const features = [
@@ -57,11 +59,8 @@ export default function Home() {
             {t('home.subtitle')}
           </p>
           <div className="row" style={{ justifyContent: 'center', marginTop: 24 }}>
-            <Link to="/campaigns/new" className="btn btn-gold">
-              {t('home.ctaPrimary')}
-            </Link>
-            <Link to="/campaigns" className="btn btn-ghost">
-              {t('home.ctaSecondary')}
+            <Link to={state.status === 'signedIn' ? '/businesses' : '/login'} className="btn btn-gold">
+              {t(state.status === 'signedIn' ? 'business.title' : 'auth.login')}
             </Link>
           </div>
           <p style={{ marginTop: 22 }}>

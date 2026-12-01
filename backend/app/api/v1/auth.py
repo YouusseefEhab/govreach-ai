@@ -15,7 +15,7 @@ from app.api.dependencies.auth import (
     require_login_origin,
 )
 from app.core.config import AuthRateLimit, settings
-from app.schemas.auth import AccountActionConfirmation, AccountEmailRequest, AccountRequestAccepted, LoginRequest, SessionRead, UserRead
+from app.schemas.auth import AccountActionConfirmation, AccountEmailRequest, AccountRequestAccepted, AuthCapabilities, LoginRequest, SessionRead, UserRead
 from app.services import accounts, rate_limit
 from app.services.account_mail import AccountMailer, AccountPurpose, MailUnavailable, get_account_mailer
 from app.services.auth import AuthContext, InvalidCredentials, InvalidSession, refresh_session, revoke_session, start_session
@@ -66,6 +66,15 @@ def _limit(db: DatabaseSession, request: Request, operation: str, email: str, po
 def _require_pilot_registration() -> None:
     if not settings.auth_registration_enabled or not settings.auth_pilot_emails:
         raise HTTPException(403, "Registration is closed.")
+
+
+@router.get("/capabilities", response_model=AuthCapabilities)
+def capabilities(request: Request):
+    return AuthCapabilities(registration_enabled=(
+        request.url.scheme == "https" and f"https://{request.url.netloc}" == settings.auth_trusted_origin
+        and settings.auth_registration_enabled and bool(settings.auth_pilot_emails)
+        and settings.auth_smtp is not None
+    ))
 
 
 @router.post(

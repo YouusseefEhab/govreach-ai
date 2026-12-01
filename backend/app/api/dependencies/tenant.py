@@ -15,6 +15,10 @@ from app.services.auth import AuthContext, InvalidSession
 from app.services.tenant import BusinessNotFound, PermissionDenied, TenantContext, get_tenant, require_role
 
 
+_ERROR_HEADER = "X-MarketPilot-Error"
+_BUSINESS_DENIED = "business_access_denied"
+
+
 class PrivateRoute(APIRoute):
     def get_route_handler(self):
         handle = super().get_route_handler()
@@ -28,7 +32,9 @@ class PrivateRoute(APIRoute):
             except InvalidSession:
                 raise HTTPException(401, "Authentication required.", headers=no_store) from None
             except BusinessNotFound:
-                raise HTTPException(404, "Business not found", headers=no_store) from None
+                raise HTTPException(404, "Business not found", headers={
+                    **no_store, _ERROR_HEADER: _BUSINESS_DENIED,
+                }) from None
             except PermissionDenied:
                 raise HTTPException(403, "Permission denied", headers=no_store) from None
             except SQLAlchemyError:
@@ -45,7 +51,13 @@ class PrivateRoute(APIRoute):
 BUSINESS_ERRORS = {
     401: {"description": "Authentication required"},
     403: {"description": "Permission denied or invalid origin or CSRF token"},
-    404: {"description": "Resource not found in the accessible business"},
+    404: {
+        "description": "Business inaccessible or resource not found in the selected business",
+        "headers": {_ERROR_HEADER: {
+            "description": "Present when the requested business is unavailable to the current user.",
+            "schema": {"type": "string", "enum": [_BUSINESS_DENIED]},
+        }},
+    },
     503: {"description": "Database unavailable"},
 }
 TENANT_ERRORS = {**BUSINESS_ERRORS, 400: {"description": "Missing or malformed X-Business-ID"}}

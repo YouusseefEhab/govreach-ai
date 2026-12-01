@@ -80,23 +80,46 @@ cd backend
 py -3.12 -m venv .venv
 .venv/Scripts/python.exe -m pip install -r requirements-dev.txt -c constraints.txt
 .venv/Scripts/python.exe -m alembic upgrade head
-.venv/Scripts/python.exe -m uvicorn app.main:app --reload
+# See the local HTTPS setup below before starting Uvicorn.
 ```
 
-Open [API documentation](http://localhost:8000/docs). On Linux/macOS use
+On Linux/macOS use
 `python3.12 -m venv .venv` and `.venv/bin/python`. Runtime dependencies are in
 `requirements.txt`; `constraints.txt` records the tested development environment.
 
-In another terminal, start the frontend:
+### Local HTTPS
+
+Use a trusted local development certificate with `IP:127.0.0.1` in its
+subject alternative names. Keep the certificate, key, and issuing CA file
+outside the checkout. Your browser must trust the development CA. Configure
+Uvicorn in the backend terminal with the certificate and matching private key.
+
+```powershell
+$env:AUTH_TRUSTED_ORIGIN = 'https://127.0.0.1:8443'
+$env:AUTH_REGISTRATION_ENABLED = 'false'
+$env:MARKETPILOT_DEV_TLS_CERT = Read-Host 'Path to your development TLS certificate'
+$env:MARKETPILOT_DEV_TLS_KEY = Read-Host 'Path to your development TLS private key'
+.venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8444 --no-proxy-headers --ssl-certfile $env:MARKETPILOT_DEV_TLS_CERT --ssl-keyfile $env:MARKETPILOT_DEV_TLS_KEY
+```
+
+In the frontend terminal, set the same certificate and key paths. Point Node
+at their trusted issuing CA before starting Vite.
 
 ```powershell
 cd frontend
 npm ci
+$env:MARKETPILOT_DEV_TLS_CERT = Read-Host 'Path to your development TLS certificate'
+$env:MARKETPILOT_DEV_TLS_KEY = Read-Host 'Path to your development TLS private key'
+$env:NODE_EXTRA_CA_CERTS = Read-Host 'Path to the issuing development CA certificate'
 npm run dev
 ```
 
-Open [the frontend](http://localhost:5173). Use `localhost` to match the existing
-backend CORS origin. The browser does not need a Gemini key.
+Open [MarketPilot AI](https://127.0.0.1:8443). Vite accepts the exact loopback
+host and proxies the API over verified TLS to the fixed loopback Uvicorn
+listener. It strips forwarding headers. The application sees the loopback peer
+for dev rate limiting. Use [FastAPI docs](https://127.0.0.1:8444/docs) to inspect
+the schema. Browser authentication uses the frontend origin on port 8443, and
+an existing verified account in the private development environment.
 
 ## API overview
 
@@ -143,27 +166,30 @@ prove server cancellation; inspect saved history before submitting again.
 ### Authentication and tenant access
 
 **Keep this intermediate build private.** Closed-pilot registration defaults to
-off in every environment. The account API supports verification and recovery.
-The frontend authentication flow and generation rate limits remain deferred.
+off in every environment. The browser supports login, business selection,
+verification, and recovery. Generation rate limits remain deferred.
 
 For isolated auth testing, set `AUTH_TRUSTED_ORIGIN` to the exact HTTPS origin
-serving the API client, such as `https://localhost:8443`, without a trailing
+serving the API client, such as `https://127.0.0.1:8443`, without a trailing
 slash. Login stays disabled while this setting is unset. Use a same-origin HTTPS
 deployment or local TLS proxy. If TLS terminates at a proxy, configure the ASGI
 server to accept the forwarded scheme only from that trusted proxy. The auth
-and tenant routes require HTTPS, including on loopback. Existing frontend CORS
-settings are intended for local development.
+and tenant routes require HTTPS, including on loopback. Serve the frontend and
+API from the same browser origin. The client uses relative URLs.
 
 | Method | Endpoint | Contract |
 | --- | --- | --- |
 | POST | `/api/v1/auth/login` | Send JSON `email` and `password` with the trusted `Origin` and `X-MarketPilot-Login: 1`. Returns safe user fields and a CSRF token and sets a host-only `Secure`, `HttpOnly`, `SameSite=Lax` cookie. |
 | GET | `/api/v1/auth/me` | Reads the session cookie and returns the user and CSRF token. A successful request renews the idle deadline up to the absolute deadline. |
 | POST | `/api/v1/auth/logout` | Send the trusted `Origin` and `X-CSRF-Token` with the cookie. Revokes the current session, clears its cookie, and returns `204`. |
+| GET | `/api/v1/auth/capabilities` | Returns one boolean, `registration_enabled`. True requires the configured HTTPS origin, the explicit pilot flag, an allowlist, and mail configuration. |
 
 The server defaults to a 30-minute idle timeout and 12-hour absolute timeout.
 `AUTH_IDLE_TIMEOUT_SECONDS` and `AUTH_ABSOLUTE_TIMEOUT_SECONDS` configure those
-limits. The browser keeps the session credential in the cookie. A future UI
-should keep the CSRF token in memory. Keep cookies, auth headers, and login
+limits. The browser keeps the session credential in the cookie and the CSRF
+token in memory. The UI restores a session using `/auth/me` and refreshes its
+view after a session change or a rejected CSRF token. The user can retry a
+rejected mutation after revalidation. Keep cookies, auth headers, and login
 bodies out of proxy logs and tracing. Routine cleanup of expired and revoked
 session rows is deferred.
 
@@ -205,8 +231,9 @@ The adapter requires authenticated SMTP over TLS. A request for email delivery
 returns `503` when mail configuration is absent. Delivery uses an in-process
 background task. After a delivery failure or worker restart, request a new link.
 Verification and reset links default to 30 and 15 minutes respectively, controlled
-by `AUTH_VERIFICATION_TTL_SECONDS` and `AUTH_RESET_TTL_SECONDS`. Link fragments
-carry the token and email for the Phase 2A.6 pages. Keep fragments, passwords, and
+by `AUTH_VERIFICATION_TTL_SECONDS` and `AUTH_RESET_TTL_SECONDS`. The confirmation
+pages remove the fragment before rendering and keep its contents in memory
+until use or navigation. Keep fragments, passwords, and
 request bodies out of frontend telemetry and logs. Confirm SMTP and the client
 flow before enabling registration.
 
@@ -240,7 +267,11 @@ limiter.
 | PATCH | `/api/v1/businesses/{business_id}` | Update a profile as an owner. |
 
 Send `X-Business-ID` with a business UUID on every campaign and content request.
-The server verifies membership and assigns new campaign ownership. Send the
+The server verifies membership and assigns new campaign ownership. When a
+business is inaccessible, its `404` includes
+`X-MarketPilot-Error: business_access_denied`. The browser discards that
+workspace and reloads memberships. A missing campaign or draft still returns
+`404` without that header. Send the
 trusted `Origin` and session-bound `X-CSRF-Token` with business, campaign, and
 content writes. Viewers can read. Editors can also create and edit campaigns,
 generate content, and edit text, which returns the package to draft. Owners can
@@ -329,27 +360,28 @@ the server before migrating and scopes cleanup to the schema created by the test
 
 ### Browser end-to-end tests
 
-The Phase 1 browser suite targets the old frontend flow. Its campaign scenarios
-require the Phase 2A.6 authentication and business selection UI before they can
-run against the protected API. Use the backend authorization tests for this phase.
-
 Install the frontend dev dependencies with `npm ci` from `frontend`. The suite
 uses Playwright with an installed Google Chrome browser. To use Microsoft Edge,
 set `$env:MARKETPILOT_E2E_BROWSER = 'msedge'` for the run.
+OpenSSL must be on `PATH` or selected explicitly. On Windows, for example, use
+the OpenSSL executable bundled with Git for Windows if available.
 
 With the dedicated PostgreSQL database prepared, use the PowerShell block above
 to set the test URL. Replace its pytest command with this command from `backend`.
 
 ```powershell
+$env:MARKETPILOT_TEST_OPENSSL = 'C:\Program Files\Git\usr\bin\openssl.exe' # if needed
 .venv/Scripts/python.exe -m pytest -q -s --postgres-integration tests/browser_e2e.py
 ```
 
 The harness builds React into a temporary directory and serves it with the real
-FastAPI routes on a random loopback port. It verifies a fresh migrated test
-schema and a server-side fake provider before Playwright proceeds. Browser
-requests to other origins are blocked. The race test delays delivery of real API
-responses, and the fixture shuts down the server and removes its schema after
-the run. Browser results and build artifacts are written under pytest's temporary
+FastAPI routes over HTTPS on a random loopback port. Playwright accepts the
+ephemeral self-signed certificate in the isolated test context. The harness
+verifies a fresh migrated PostgreSQL schema and server-side fake mail and text
+providers before Playwright proceeds. Test users have real session cookies and
+memberships. Browser requests to other origins are blocked. Delay tests hold
+real API responses, and the fixture shuts down the server and removes its schema
+after the run. Browser results and builds are written under pytest's temporary
 directory.
 
 ## Evaluation and limitations

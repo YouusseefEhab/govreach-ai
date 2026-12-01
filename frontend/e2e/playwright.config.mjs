@@ -2,7 +2,7 @@ import { defineConfig } from '@playwright/test'
 
 const baseURL = process.env.MARKETPILOT_E2E_URL
 const token = process.env.MARKETPILOT_E2E_TOKEN
-if (!/^http:\/\/127\.0\.0\.1:[1-9][0-9]*$/.test(baseURL ?? '') || !/^[a-f0-9]{32}$/.test(token ?? '')) {
+if (!/^https:\/\/127\.0\.0\.1:[1-9][0-9]*$/.test(baseURL ?? '') || !/^[a-f0-9]{32}$/.test(token ?? '')) {
   throw new Error('Start the browser tests through the isolated backend pytest harness.')
 }
 
@@ -13,5 +13,6 @@ export default defineConfig({
   testDir: '.',
   workers: 1,
   reporter: 'list',
-  use: { baseURL, channel, serviceWorkers: 'block' },
+  // The isolated HTTPS listener uses a fresh self-signed certificate each run.
+  use: { baseURL, channel, ignoreHTTPSErrors: true, serviceWorkers: 'block' },
 })

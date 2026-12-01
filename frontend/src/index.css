@@ -173,6 +173,14 @@ button {
   color: #fff;
 }
 
+.app-nav .btn-ghost {
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.35);
+}
+.app-nav .btn-ghost:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+}
+
 .lang-toggle {
   display: inline-flex;
   border: 1px solid rgba(255, 255, 255, 0.25);
@@ -632,10 +640,55 @@ button {
 
 /* Responsive header */
 @media (max-width: 640px) {
+  .app-header__inner {
+    height: auto;
+    min-height: var(--header-h);
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 8px 12px;
+  }
   .brand__title span {
     display: none;
+  }
+  .app-nav {
+    order: 1;
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+    margin-inline-start: 0;
   }
   .app-nav a {
     padding: 8px 10px;
   }
+  .lang-toggle {
+    flex: none;
+    margin-inline-start: auto;
+  }
+}
+
+.account-panel {
+  max-width: 540px;
+  margin-inline: auto;
+  width: 100%;
+}
+
+.account-panel h1 {
+  font-size: 24px;
+  margin: 0;
+}
+
+.account-fields {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-inline-size: 0;
+}
+
+.business-picker {
+  flex-wrap: wrap;
+  padding-block: 8px;
+}
+
+.business-picker .select {
+  width: auto;
+  max-width: 100%;
 }

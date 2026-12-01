@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { deleteCampaign, listCampaigns } from '../services/api'
+import ApiNotice from '../components/ApiNotice'
+import { useTenant } from '../hooks/useBusiness'
 import { useLanguage } from '../hooks/useLanguage'
 import StatusBadge from '../components/StatusBadge'
 import type { Campaign } from '../types/api'
@@ -11,21 +12,22 @@ const LIMIT = 10
 
 export default function Campaigns() {
   const { t, lang } = useLanguage()
+  const { api, canEdit, isOwner } = useTenant()
   const qc = useQueryClient()
   const [page, setPage] = useState(0)
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ['campaigns', page],
-    queryFn: () => listCampaigns(page * LIMIT, LIMIT),
+    queryFn: ({ signal }) => api.listCampaigns(page * LIMIT, LIMIT, signal),
   })
 
   const del = useMutation({
-    mutationFn: deleteCampaign,
+    mutationFn: api.deleteCampaign,
     onSuccess: () => qc.invalidateQueries({ queryKey: ['campaigns'] }),
   })
 
   const onDelete = (c: Campaign) => {
-    if (window.confirm(t('camp.confirmDelete'))) del.mutate(c.id)
+    if (isOwner && window.confirm(t('camp.confirmDelete'))) del.mutate(c.id)
   }
 
   const formatDate = (iso: string) =>
@@ -42,12 +44,12 @@ export default function Campaigns() {
           <h2 className="section-title">{t('camp.title')}</h2>
           <p className="section-sub">{t('camp.sub')}</p>
         </div>
-        <Link to="/campaigns/new" className="btn btn-primary">
+        {canEdit && <Link to="/campaigns/new" className="btn btn-primary">
           + {t('camp.new')}
-        </Link>
+        </Link>}
       </div>
 
-      {del.isError && <p className="alert alert-error" role="alert">{t('campaign.errDelete')}</p>}
+      {del.isError && <ApiNotice error={del.error} fallback="campaign.errDelete" />}
       <div className="card">
         {isLoading ? (
           <div className="state">
@@ -56,15 +58,15 @@ export default function Campaigns() {
           </div>
         ) : isError ? (
           <div className="state">
-            <p className="alert alert-error">{t('common.error')}</p>
+            <ApiNotice error={error} />
           </div>
         ) : !data || data.length === 0 ? (
           <div className="state">
             <h3>{t('camp.empty')}</h3>
-            <p className="muted">{t('camp.emptyHint')}</p>
-            <Link to="/campaigns/new" className="btn btn-primary">
+            {canEdit && <p className="muted">{t('camp.emptyHint')}</p>}
+            {canEdit && <Link to="/campaigns/new" className="btn btn-primary">
               {t('camp.new')}
-            </Link>
+            </Link>}
           </div>
         ) : (
           <table className="table">
@@ -103,14 +105,14 @@ export default function Campaigns() {
                       >
                         {t('camp.open')}
                       </Link>
-                      <button
+                      {isOwner && <button
                         type="button"
                         className="btn btn-danger btn-sm"
                         onClick={() => onDelete(c)}
                         disabled={del.isPending}
                       >
                         {t('camp.delete')}
-                      </button>
+                      </button>}
                     </div>
                   </td>
                 </tr>

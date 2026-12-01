@@ -13,6 +13,7 @@ async function testStatus(request) {
   expect(status.database).toBe('marketpilot_integration_test')
   expect(status.schema).toMatch(/^marketpilot_it_[a-f0-9]{32}$/)
   expect(status.provider).toBe('fake')
+  expect(status.mail).toBe('fake')
   return status
 }
 
@@ -26,6 +27,52 @@ const button = (page, name) => page.getByRole('button', { name, exact: true })
 const packages = (page) => page.locator('.pkg')
 const override = (page) => page.getByLabel('Audience override (optional)')
 const campaignPath = (page) => campaignsPath + '/' + new URL(page.url()).pathname.split('/').at(-1)
+const browserPassword = 'synthetic browser test passphrase'
+const address = (name) => name + '@browser.example.test'
+
+async function signIn(page, user = 'owner', password = browserPassword) {
+  await page.goto('/login')
+  await page.getByLabel('Email address').fill(address(user))
+  await page.getByLabel('Password', { exact: true }).fill(password)
+  const [response] = await Promise.all([
+    responseFor(page, 'POST', '/api/v1/auth/login'),
+    button(page, 'Sign in').click(),
+  ])
+  expect(response.status()).toBe(200)
+  expect(await response.headerValue('set-cookie')).toMatch(/HttpOnly.*SameSite=lax.*Secure/i)
+  expect(await page.evaluate(() => document.cookie)).not.toMatch(/session/i)
+  await expect(button(page, 'Sign out')).toBeVisible()
+  await page.getByRole('link', { name: 'Businesses', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Businesses', exact: true })).toBeVisible()
+}
+
+async function selectBusiness(page, name = 'Shared Bakery', role = 'Owner') {
+  await page.getByLabel('Business', { exact: true }).selectOption({ label: `${name} · ${role}` })
+  if (new URL(page.url()).pathname === '/businesses') {
+    await page.getByRole('main').getByRole('link', { name: 'Campaigns', exact: true }).click()
+  }
+  await expect(page).toHaveURL(/\/campaigns$/)
+}
+
+async function tenantHeaders(page) {
+  const response = await page.request.get('/api/v1/auth/me')
+  expect(response.status()).toBe(200)
+  const { csrf_token } = await response.json()
+  return {
+    'X-Business-ID': await page.getByLabel('Business', { exact: true }).inputValue(),
+    'X-CSRF-Token': csrf_token,
+    Origin: new URL(page.url()).origin,
+  }
+}
+
+async function signOut(page) {
+  const [response] = await Promise.all([
+    responseFor(page, 'POST', '/api/v1/auth/logout'),
+    button(page, 'Sign out').click(),
+  ])
+  expect(response.status()).toBe(204)
+  await expect(page).toHaveURL(/\/login$/)
+}
 
 function responseFor(page, method, path) {
   return page.waitForResponse((response) => {
@@ -68,12 +115,21 @@ async function generate(page, action, body, status = 201) {
 }
 
 async function savedHistory(page) {
-  const response = await page.request.get(campaignPath(page) + '/contents')
+  const response = await page.request.get(campaignPath(page) + '/contents', { headers: await tenantHeaders(page) })
   expect(response.ok()).toBe(true)
   return response.json()
 }
 
 test('marketing CRUD, bilingual generation, review and history persist across reload', async ({ page }) => {
+  await signIn(page)
+  await page.getByLabel('Business display name').fill('Browser-created bakery')
+  const [business] = await Promise.all([
+    responseFor(page, 'POST', '/api/v1/businesses'),
+    button(page, 'Create business').click(),
+  ])
+  expect(business.status()).toBe(201)
+  expect(await business.json()).toMatchObject({ display_name: 'Browser-created bakery', role: 'owner' })
+  await selectBusiness(page, 'Browser-created bakery')
   const title = 'Pastry weekend browser campaign'
   await createCampaign(page, title)
   await expect(page.getByText('1200.50 EGP', { exact: true })).toBeVisible()
@@ -136,9 +192,16 @@ test('marketing CRUD, bilingual generation, review and history persist across re
   const reviewedHistory = english.filter({ hasText: edited })
   await expect(reviewedHistory.getByText('Approved', { exact: true })).toBeVisible()
   await expect(button(reviewedHistory, 'Edit')).toHaveCount(0)
+  await signOut(page)
+  expect((await page.request.get('/api/v1/auth/me')).status()).toBe(401)
+  await page.goBack()
+  await expect(page).toHaveURL(/\/login$/)
+  await expect(page.getByText(edited, { exact: true })).toHaveCount(0)
 })
 
 test('legacy generation keeps its required audience, tone and traffic sources', async ({ page }) => {
+  await signIn(page)
+  await selectBusiness(page)
   await createCampaign(page, 'Seat belt browser campaign', false)
   const audience = page.getByLabel('Audience', { exact: true })
   const tone = page.getByLabel('Tone', { exact: true })
@@ -155,6 +218,7 @@ test('legacy generation keeps its required audience, tone and traffic sources', 
   })
 
   const legacy = await page.request.post(campaignsPath, {
+    headers: await tenantHeaders(page),
     data: { domain: 'marketing', title: 'Historical domain browser campaign', objective: 'Legacy rows' },
   })
   expect(legacy.status()).toBe(201)
@@ -167,6 +231,8 @@ test('legacy generation keeps its required audience, tone and traffic sources', 
 })
 
 test('marketing failures stay safe and Arabic RTL labels remain accessible', async ({ page, request }) => {
+  await signIn(page)
+  await selectBusiness(page)
   await createCampaign(page, 'Safe errors browser campaign')
   await generate(page, () => button(page, 'Generate draft').click(), {})
   const before = await savedHistory(page)
@@ -207,6 +273,8 @@ test('marketing failures stay safe and Arabic RTL labels remain accessible', asy
 })
 
 test('same-turn submissions send one POST and refresh past an older delayed GET', async ({ page }) => {
+  await signIn(page)
+  await selectBusiness(page)
   await createCampaign(page, 'Delayed generations browser campaign')
   const path = campaignPath(page)
   const staleReady = Promise.withResolvers()
@@ -261,4 +329,331 @@ test('same-turn submissions send one POST and refresh past an older delayed GET'
     releaseStale.resolve()
     releasePost.resolve()
   }
+})
+
+test('switching businesses discards delayed reads and account switching keeps private data separate', async ({ page }) => {
+  await signIn(page)
+  await selectBusiness(page)
+  const title = 'Shared business secret campaign'
+  await createCampaign(page, title)
+  const id = campaignPath(page)
+  const oldBusiness = (await tenantHeaders(page))['X-Business-ID']
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  await page.route(
+    (url) => url.pathname === campaignsPath,
+    async (route) => {
+      if (route.request().headers()['x-business-id'] !== oldBusiness) return route.continue()
+      const response = await route.fetch({ maxRedirects: 0 })
+      started.resolve((await response.json()).some((row) => row.title === title))
+      await release.promise
+      await route.fulfill({ response }).catch(() => {})
+    },
+  )
+  try {
+    await page.getByRole('link', { name: 'Campaigns', exact: true }).click()
+    expect(await started.promise).toBe(true)
+    await selectBusiness(page, 'Alternate Studio')
+    await expect(page.getByText(title, { exact: true })).toHaveCount(0)
+    release.resolve()
+    await expect(page.getByText('No campaigns yet.', { exact: true })).toBeVisible()
+    await expect(page.getByText(title, { exact: true })).toHaveCount(0)
+    expect((await page.request.get(id, { headers: await tenantHeaders(page) })).status()).toBe(404)
+    await page.reload()
+    await expect(page.getByLabel('Business', { exact: true }).locator('option:checked')).toHaveText('Alternate Studio · Owner')
+    await signOut(page)
+    await signIn(page, 'other')
+    await selectBusiness(page, 'Private Workshop')
+    await expect(page.getByText(title, { exact: true })).toHaveCount(0)
+    await expect(page.getByText('Quarantined browser fixture', { exact: true })).toHaveCount(0)
+    await expect(page.getByLabel('Business', { exact: true }).locator('option')).toHaveCount(2)
+  } finally {
+    release.resolve()
+  }
+})
+
+test('viewers cannot write, editors can edit to draft, and owner review remains explicit', async ({ page }) => {
+  await signIn(page)
+  await selectBusiness(page)
+  await createCampaign(page, 'Role permission browser campaign')
+  const path = new URL(page.url()).pathname
+  await generate(page, () => button(page, 'Generate draft').click(), {})
+  const english = page.locator('.pkg[dir="ltr"]')
+  await button(english, 'Approve').click()
+  await expect(english.getByText('Approved', { exact: true })).toBeVisible()
+  await signOut(page)
+
+  await signIn(page, 'viewer')
+  await page.goto(path)
+  await expect(english.getByText('Approved', { exact: true })).toBeVisible()
+  for (const action of ['Generate draft', 'Edit campaign details', 'Delete campaign', 'Edit', 'Approve', 'Reject']) {
+    await expect(button(page, action)).toHaveCount(0)
+  }
+  await page.goto('/campaigns/new')
+  await expect(page.getByRole('alert')).toContainText('permission')
+  await signOut(page)
+
+  await signIn(page, 'editor')
+  await page.goto(path)
+  await expect(button(page, 'Generate draft')).toBeVisible()
+  await expect(button(page, 'Edit campaign details')).toBeVisible()
+  await expect(button(page, 'Delete campaign')).toHaveCount(0)
+  await expect(button(english, 'Approve')).toHaveCount(0)
+  await expect(button(english, 'Reject')).toHaveCount(0)
+  await button(english, 'Edit').click()
+  await english.getByRole('textbox').first().fill('Updated by the editor')
+  await button(english, 'Save changes').click()
+  await expect(english.getByText('Draft', { exact: true })).toBeVisible()
+  await expect(english.getByText('Updated by the editor')).toBeVisible()
+})
+
+async function fakeLink(request, email, purpose) {
+  let message
+  await expect.poll(async () => {
+    const response = await request.get('/__e2e/mail', {
+      params: { email }, headers: { 'X-MarketPilot-E2E': token },
+    })
+    message = (await response.json()).find((item) => item.purpose === purpose)
+    return Boolean(message)
+  }).toBe(true)
+  return new URLSearchParams({ email: message.email, token: message.token })
+}
+
+test('verification and recovery use fake email, consume URL fragments, and revoke sessions', async ({ page, request }) => {
+  await page.goto('/login')
+  await expect(page.getByRole('link', { name: 'Request pilot access' })).toHaveCount(0)
+  await page.goto('/register')
+  await expect(page.getByRole('heading', { name: 'Pilot registration is closed' })).toBeVisible()
+  await page.goto('/request-verification')
+  await page.getByLabel('Email address').fill(address('verify'))
+  await button(page, 'Send email link').click()
+  await expect(page.getByRole('status')).toHaveText('If the address is eligible, it will receive account instructions.')
+  const verificationLink = '/verify-email#' + await fakeLink(request, address('verify'), 'verify_email')
+  await page.goto(verificationLink)
+  await expect(page).toHaveURL(/\/verify-email$/)
+  const proof = new URLSearchParams(verificationLink.split('#')[1]).get('token')
+  expect(await page.evaluate((value) => [document.body.innerText, JSON.stringify(localStorage),
+    JSON.stringify(sessionStorage)].some((part) => part.includes(value)), proof)).toBe(false)
+  const password = 'different synthetic browser passphrase'
+  await page.getByLabel('New password').fill(password)
+  await button(page, 'Save password').click()
+  await expect(page.getByRole('status')).toContainText('Email verified')
+  await page.goto(verificationLink)
+  await page.getByLabel('New password').fill(password)
+  await button(page, 'Save password').click()
+  await expect(page.getByRole('alert')).toHaveText('This link is invalid, expired, or already used.')
+  await signIn(page, 'verify', password)
+  await signOut(page)
+
+  await signIn(page, 'recover')
+  await page.goto('/forgot-password')
+  await page.getByLabel('Email address').fill(address('recover'))
+  await button(page, 'Send email link').click()
+  await expect(page.getByRole('status')).toContainText('If the address is eligible')
+  await page.goto('/reset-password#' + await fakeLink(request, address('recover'), 'reset_password'))
+  await expect(page).toHaveURL(/\/reset-password$/)
+  await page.getByLabel('New password').fill(password)
+  await button(page, 'Save password').click()
+  await expect(page.getByRole('status')).toContainText('Password updated')
+  expect((await page.request.get('/api/v1/auth/me')).status()).toBe(401)
+  await signIn(page, 'recover', password)
+})
+
+test('an expired session clears campaign views and asks for a fresh login', async ({ page }) => {
+  await signIn(page)
+  await selectBusiness(page)
+  await createCampaign(page, 'Session invalidation campaign')
+  const response = await page.request.post('/api/v1/auth/logout', { headers: await tenantHeaders(page) })
+  expect(response.status()).toBe(204)
+  await page.getByRole('link', { name: 'Campaigns', exact: true }).click()
+  await expect(page).toHaveURL(/\/login$/)
+  await expect(page.getByText('Your session ended. Sign in to continue.')).toBeVisible()
+  await expect(page.getByText('Session invalidation campaign')).toHaveCount(0)
+})
+
+test('a stale CSRF proof triggers session restore without replaying the mutation', async ({ page }) => {
+  await signIn(page)
+  const replacement = await page.request.post('/api/v1/auth/login', {
+    headers: { Origin: new URL(page.url()).origin, 'X-MarketPilot-Login': '1' },
+    data: { email: address('other'), password: browserPassword },
+  })
+  expect(replacement.status()).toBe(200)
+  let writes = 0
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/v1/businesses' && request.method() === 'POST') writes++
+  })
+  await page.getByLabel('Business display name').fill('Never created')
+  const [denied] = await Promise.all([
+    responseFor(page, 'POST', '/api/v1/businesses'),
+    button(page, 'Create business').click(),
+  ])
+  expect(denied.status()).toBe(403)
+  await expect(page.getByLabel('Business', { exact: true }).locator('option:checked')).toHaveText('Private Workshop · Owner')
+  await expect(page.getByText('Never created')).toHaveCount(0)
+  expect(writes).toBe(1)
+  await page.getByLabel('Business display name').fill('Created after CSRF restore')
+  const [accepted] = await Promise.all([
+    responseFor(page, 'POST', '/api/v1/businesses'),
+    button(page, 'Create business').click(),
+  ])
+  expect(accepted.status()).toBe(201)
+})
+
+test('authentication shows server retry timing and safe temporary failure messages', async ({ page }) => {
+  const loginPath = '/api/v1/auth/login'
+  await page.goto('/login')
+  await page.getByLabel('Email address').fill(address('limits'))
+  await page.getByLabel('Password', { exact: true }).fill('synthetic incorrect passphrase')
+  for (let i = 0; i < 9; i++) {
+    const [response] = await Promise.all([responseFor(page, 'POST', loginPath), button(page, 'Sign in').click()])
+    expect(response.status()).toBe(i === 8 ? 429 : 401)
+    if (i < 8) await expect(page.getByRole('alert')).toHaveText('The email address or password is incorrect.')
+    else {
+      const retry = await response.headerValue('retry-after')
+      expect(Number(retry)).toBeGreaterThan(0)
+      await expect(page.getByRole('alert')).toHaveText(`Too many attempts. Try again in ${retry} seconds.`)
+    }
+  }
+  // Only this auxiliary UI error is stubbed. Account and generation flows use the real API.
+  await page.route((url) => url.pathname === loginPath, (route) =>
+    route.fulfill({ status: 503, json: { detail: 'PRIVATE_TEST_DETAIL' } }))
+  await button(page, 'Sign in').click()
+  await expect(page.getByRole('alert')).toHaveText('This service is temporarily unavailable. Try again later.')
+})
+
+test('cross-tab logout hides cached campaigns before a held session response returns', async ({ page, context }) => {
+  await signIn(page, 'tab-owner')
+  await selectBusiness(page)
+  const title = 'Private campaign in the first tab'
+  await createCampaign(page, title)
+  const saved = await generate(page, () => button(page, 'Generate draft').click(), {})
+  const privateDraft = saved.contents.find((item) => item.language === 'english').content.headline
+  const detail = new URL(page.url()).pathname
+  const scopedPath = campaignPath(page)
+  const second = await context.newPage()
+  await second.goto('/businesses')
+  await expect(second.getByRole('heading', { name: 'Businesses' })).toBeVisible()
+
+  const meStarted = Promise.withResolvers()
+  const releaseMe = Promise.withResolvers()
+  const contentsStarted = Promise.withResolvers()
+  const releaseContents = Promise.withResolvers()
+  const attemptedMeDelivery = Promise.withResolvers()
+  let holdingMe = false
+  await page.route((url) => url.pathname === scopedPath + '/contents', async (route) => {
+    const response = await route.fetch({ maxRedirects: 0 })
+    contentsStarted.resolve(await response.json())
+    await releaseContents.promise
+    await route.fulfill({ response }).catch(() => {})
+  })
+  await page.reload()
+  await expect(page.getByRole('heading', { name: title })).toBeVisible()
+  expect((await contentsStarted.promise).some((item) => item.content.headline === privateDraft)).toBe(true)
+  await page.route((url) => url.pathname === '/api/v1/auth/me', async (route) => {
+    const response = await route.fetch({ maxRedirects: 0 })
+    if (holdingMe) return route.fulfill({ response })
+    holdingMe = true
+    meStarted.resolve(response.status())
+    await releaseMe.promise
+    await route.fulfill({ response }).catch(() => {})
+    attemptedMeDelivery.resolve()
+  })
+
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    expect(await meStarted.promise).toBe(200)
+    await signOut(second)
+    expect((await second.request.get('/api/v1/auth/me')).status()).toBe(401)
+    await expect(page.getByRole('heading', { name: title })).toHaveCount(0)
+
+    await signIn(second, 'tab-replacement')
+    await expect(page.getByRole('heading', { name: title })).toHaveCount(0)
+    releaseMe.resolve()
+    releaseContents.resolve()
+    await attemptedMeDelivery.promise
+    await page.getByRole('link', { name: 'Businesses', exact: true }).click()
+    await expect(page.getByLabel('Business', { exact: true }).locator('option:checked')).toHaveText('Private Workshop · Owner')
+    await page.goto(detail)
+    await expect(page.getByRole('alert')).toHaveText('This campaign could not be found.')
+    await expect(page.getByRole('heading', { name: title })).toHaveCount(0)
+    await expect(page.getByText(privateDraft, { exact: true })).toHaveCount(0)
+  } finally {
+    releaseContents.resolve()
+    releaseMe.resolve()
+  }
+})
+
+test('membership denial hides the tenant while fresh memberships are still pending', async ({ page, request }) => {
+  await signIn(page, 'revoked-owner')
+  await selectBusiness(page)
+  await page.goto('/campaigns/999999')
+  await expect(page.getByRole('alert')).toHaveText('This campaign could not be found.')
+  await expect(page.getByLabel('Business', { exact: true }).locator('option:checked')).toHaveText('Shared Bakery · Owner')
+
+  const title = 'Campaign in the revoked business'
+  await createCampaign(page, title)
+  const revoked = await page.request.post('/__e2e/revoke-membership', {
+    headers: { 'X-MarketPilot-E2E': token },
+    data: { business_id: (await tenantHeaders(page))['X-Business-ID'] },
+  })
+  expect(revoked.status()).toBe(200)
+  const providerCalls = (await testStatus(request)).provider_calls
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  await page.route((url) => url.pathname === '/api/v1/businesses', async (route) => {
+    const response = await route.fetch({ maxRedirects: 0 })
+    started.resolve((await response.json()).map((business) => business.display_name))
+    await release.promise
+    await route.fulfill({ response }).catch(() => {})
+  })
+  try {
+    const [denied] = await Promise.all([responseFor(page, 'POST', generationPath), button(page, 'Generate draft').click()])
+    expect(denied.status()).toBe(404)
+    expect((await testStatus(request)).provider_calls).toBe(providerCalls)
+    await expect(page.getByRole('heading', { name: title })).toHaveCount(0)
+    await expect(page.getByLabel('Business', { exact: true })).toHaveCount(0)
+    expect(await started.promise).toEqual(['Alternate Studio'])
+    expect(await denied.headerValue('x-marketpilot-error')).toBe('business_access_denied')
+    release.resolve()
+    await expect(page).toHaveURL(/\/businesses$/)
+    await expect(page.getByRole('option', { name: 'Shared Bakery · Owner' })).toHaveCount(0)
+    await selectBusiness(page, 'Alternate Studio')
+    await expect(page.getByText(title, { exact: true })).toHaveCount(0)
+  } finally {
+    release.resolve()
+  }
+})
+
+test('React Router confirmation variants scrub fragments before showing the form', async ({ page }) => {
+  const proof = 's'.repeat(43)
+  const urlPart = new URLSearchParams({ email: address('verify'), token: proof })
+  const leakage = []
+  page.on('request', (r) => {
+    if ([r.url(), r.postData()].some((value) => value?.includes(proof))) leakage.push('request')
+  })
+  page.on('console', (message) => { if (message.text().includes(proof)) leakage.push('console') })
+  for (const path of ['/verify-email', '/verify-email/', '/Verify-Email//', '/%76erify-email',
+    '/reset-password', '/reset-password/', '/Reset-Password//', '/%72eset-password']) {
+    await page.goto(path + '#' + urlPart)
+    await expect(page.getByLabel('New password')).toBeVisible()
+    expect(new URL(page.url()).hash).toBe('')
+    expect(await page.evaluate((value) => [document.body.innerText, JSON.stringify(localStorage),
+      JSON.stringify(sessionStorage)].some((part) => part.includes(value)), proof)).toBe(false)
+  }
+  await page.goto('/reset-password/#token=invalid')
+  await expect(page.getByRole('alert')).toHaveText('This link is invalid, expired, or already used.')
+  expect(new URL(page.url()).hash).toBe('')
+  expect(leakage).toEqual([])
+})
+
+test('signed-in header fits 320px and the Arabic toggle supports pointer and keyboard input', async ({ page }) => {
+  await signIn(page, 'tab-owner')
+  await page.setViewportSize({ width: 320, height: 700 })
+  const header = page.locator('header')
+  await expect.poll(() => header.evaluate((element) => element.scrollWidth)).toBeLessThanOrEqual(320)
+  await expect(button(page, 'Sign out')).toHaveCSS('color', 'rgb(255, 255, 255)')
+  await button(page, 'ع').click()
+  await expect(page.locator('html')).toHaveAttribute('dir', 'rtl')
+  await button(page, 'EN').press('Enter')
+  await expect(page.locator('html')).toHaveAttribute('dir', 'ltr')
 })

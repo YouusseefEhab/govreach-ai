@@ -36,7 +36,7 @@ Provider = Annotated[TextProvider, Depends(get_text_provider)]
         "stored target audience when audience is omitted. Legacy campaigns require audience. "
         "Human review is required. Each call creates a generation and may consume provider quota or credits."
     ),
-    responses={404: {"description": "Campaign not found"}, 502: {"description": "Invalid provider output"},
+    responses={502: {"description": "Invalid provider output"},
                503: {"description": "Provider or storage unavailable"}, 504: {"description": "Provider timeout"}},
 )
 def generate_text(

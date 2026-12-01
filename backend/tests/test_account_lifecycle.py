@@ -122,6 +122,32 @@ def test_registration_defaults_closed_in_production_and_does_no_work(client, lif
         assert db.scalar(select(AuthRateLimitBucket.key_digest)) is None
 
 
+def test_public_capability_enables_only_a_configured_pilot_on_its_https_origin(client, monkeypatch):
+    path = BASE + "/capabilities"
+
+    def capability(browser):
+        response = browser.get(path)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert "set-cookie" not in response.headers
+        return response.json()
+
+    assert capability(client) == {"registration_enabled": False}
+    monkeypatch.setattr(settings, "auth_registration_enabled", True)
+    monkeypatch.setattr(settings, "auth_pilot_emails", [EMAIL])
+    assert capability(client) == {"registration_enabled": False}
+    monkeypatch.setattr(settings, "auth_smtp", AuthSMTP(
+        host="mail.example.test", sender="pilot@example.test", username="fake", password=SecretStr("fake-only"),
+    ))
+    assert capability(client) == {"registration_enabled": True}
+    with TestClient(app, base_url="http://pilot.example.test") as insecure:
+        assert capability(insecure) == {"registration_enabled": False}
+    with TestClient(app, base_url="https://elsewhere.example.test") as other_origin:
+        assert capability(other_origin) == {"registration_enabled": False}
+
+    operation = client.get("/openapi.json").json()["paths"][path]["get"]
+    assert operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/AuthCapabilities")
+
+
 def test_pilot_signup_is_allowlisted_and_mailbox_holder_chooses_first_password(client, lifecycle_engine, mailbox, monkeypatch):
     approved = "Owner@Example.Test"
     monkeypatch.setattr(settings, "auth_registration_enabled", True)

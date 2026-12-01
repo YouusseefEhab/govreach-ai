@@ -325,7 +325,7 @@ def test_auth_openapi_is_scoped_to_the_new_routes(auth_client):
     schema = auth_client.get("/openapi.json").json()
     paths = schema["paths"]
     assert {path for path in paths if path.startswith(AUTH)} == {
-        f"{AUTH}/{name}" for name in ("login", "me", "logout", "register", "verification/request",
+        f"{AUTH}/{name}" for name in ("login", "me", "logout", "capabilities", "register", "verification/request",
                                       "verification/confirm", "password-reset/request", "password-reset/confirm")
     }
     assert schema["components"]["securitySchemes"]["MarketPilotSession"] == {

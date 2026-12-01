@@ -130,8 +130,10 @@ def test_selector_is_validated_and_always_requires_membership(actors, provider):
     assert_denied(outsider.get(CAMPAIGNS, headers=duplicate), 400)
     for selector in (business_id, str(uuid4())):
         headers = {"X-Business-ID": selector}
-        assert_denied(outsider.get(CAMPAIGNS, headers=headers), 404, "Business not found")
-        assert_denied(outsider.post(CAMPAIGNS + "/1/generate-text", json={}, headers=headers), 404, "Business not found")
+        for denied in (outsider.get(CAMPAIGNS, headers=headers),
+                       outsider.post(CAMPAIGNS + "/1/generate-text", json={}, headers=headers)):
+            assert_denied(denied, 404, "Business not found")
+            assert denied.headers["X-MarketPilot-Error"] == "business_access_denied"
     assert provider.calls == []
 
 
@@ -232,7 +234,9 @@ def test_scoped_pagination_and_hidden_resources_have_identical_errors(actors, se
         for campaign_id, content_id in ((foreign, foreign_content), (historical, historical_content), (999999, 999999)):
             for method, resource, body in operations(campaign_id, content_id)[2:]:
                 detail = "Generated content not found" if resource.startswith(CONTENTS) else "Campaign not found"
-                assert_denied(client.request(method, resource, json=body), 404, detail)
+                missing = client.request(method, resource, json=body)
+                assert_denied(missing, 404, detail)
+                assert "X-MarketPilot-Error" not in missing.headers
             # Even a well-formed but invalid generation payload cannot disclose campaign visibility.
             assert_denied(client.post(f"{CAMPAIGNS}/{campaign_id}/generate-text", json={"audience": False}), 404)
     assert len(provider.calls) == 1
@@ -492,6 +496,7 @@ def test_openapi_declares_cookie_scope_csrf_and_success_contracts(actors):
         operation = paths[path][method.lower()]
         assert operation["security"] == [{"MarketPilotSession": []}]
         assert {"400", "401", "403", "404"} <= set(operation["responses"])
+        assert "X-MarketPilot-Error" in operation["responses"]["404"]["headers"]
         headers = {param["name"].lower() for param in operation["parameters"] if param["in"] == "header"}
         assert "x-business-id" in headers
         if method != "GET":
