@@ -2,9 +2,11 @@ import json
 import os
 from pathlib import Path
 import smtplib
+from unittest.mock import patch
 
 import pytest
 from alembic.config import Config
+from pydantic_settings import DotEnvSettingsSource, EnvSettingsSource
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
@@ -13,12 +15,14 @@ from postgres_integration import isolated_postgres_schema, postgres_test_url
 
 # Configure before importing app settings; never use the development database.
 os.environ["DATABASE_URL"] = "sqlite+pysqlite:///:memory:"
-os.environ["REDIS_URL"] = "redis://localhost:6379/0"
-os.environ["JWT_SECRET"] = "isolated-test-secret"
 os.environ["GEMINI_API_KEY"] = ""
-os.environ["OPENAI_API_KEY"] = ""
 
-from app.core.config import settings
+# Isolate application startup from the developer dotenv and inherited app settings.
+with (
+    patch.object(DotEnvSettingsSource, "_load_env_vars", return_value={}),
+    patch.object(EnvSettingsSource, "_load_env_vars", return_value={"database_url": os.environ["DATABASE_URL"]}),
+):
+    from app.core.config import settings
 from app.core.database import Base, get_db
 from app.main import app
 from app.models import GenerationQuotaState

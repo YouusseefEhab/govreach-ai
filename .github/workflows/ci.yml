@@ -11,8 +11,8 @@ permissions:
 jobs:
   backend:
     name: Backend tests and PostgreSQL integration
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: backend
@@ -20,20 +20,18 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_USER: govreach_test
+          POSTGRES_USER: marketpilot_test
           POSTGRES_PASSWORD: test_only_password
-          POSTGRES_DB: govreach_test
+          POSTGRES_DB: marketpilot_integration_test
         ports:
-          - 5432:5432
+          - "127.0.0.1::5432"
         options: >-
-          --health-cmd "pg_isready -U govreach_test -d govreach_test"
+          --health-cmd "pg_isready -U marketpilot_test -d marketpilot_integration_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
     env:
-      DATABASE_URL: postgresql+psycopg://govreach_test:test_only_password@localhost:5432/govreach_test
-      REDIS_URL: redis://localhost:6379/0
-      JWT_SECRET: ci_only_test_secret
+      AUTH_REGISTRATION_ENABLED: "false"
       GEMINI_API_KEY: ""
     steps:
       - uses: actions/checkout@v7
@@ -49,34 +47,52 @@ jobs:
             backend/constraints.txt
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt -c constraints.txt
+      - name: Check dependencies
+        run: python -m pip check
       - name: Run isolated tests
         run: python -m pytest -q
       - name: Check repository for local files and credentials
         run: python ../scripts/check_repository.py
-      - name: Apply and verify PostgreSQL migrations
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend and Playwright Chromium
+        working-directory: frontend
         run: |
-          python -m alembic upgrade head
-          python -m alembic check
-      - name: Verify API with a fake provider
-        run: python -m scripts.check_generation_api
-      - name: Run isolated PostgreSQL authorization tests
+          npm ci
+          npx --no-install playwright install --with-deps chromium
+      - name: Verify PostgreSQL and the HTTPS browser and development proxy
         env:
-          MARKETPILOT_TEST_DATABASE_URL: postgresql+psycopg://govreach_test:test_only_password@127.0.0.1:5432/marketpilot_integration_test
+          DATABASE_URL: postgresql+psycopg://marketpilot_test:test_only_password@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/marketpilot_integration_test
+          MARKETPILOT_TEST_DATABASE_URL: postgresql+psycopg://marketpilot_test:test_only_password@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/marketpilot_integration_test
+          MARKETPILOT_E2E_BROWSER: chromium
         run: |
           python - <<'PY'
-          import os
-          from sqlalchemy import create_engine
+          from alembic import command
+          from alembic.config import Config
+          from alembic.runtime.migration import MigrationContext
+          from app.core.config import settings
+          from scripts.isolated_database import diagnostic_connection
 
-          with create_engine(os.environ["DATABASE_URL"], isolation_level="AUTOCOMMIT").connect() as connection:
-              if connection.exec_driver_sql("SELECT current_database()").scalar_one() != "govreach_test":
-                  raise RuntimeError("Expected the CI-only PostgreSQL database")
-              connection.exec_driver_sql("CREATE DATABASE marketpilot_integration_test")
+          config = Config("alembic.ini")
+          with diagnostic_connection() as connection:
+              settings.database_url = connection.engine.url.render_as_string(hide_password=False)
+              command.upgrade(config, "head")
+              command.check(config)
+          with diagnostic_connection() as connection:
+              assert MigrationContext.configure(connection).get_current_revision() == "f42bc913a6e0"
           PY
-          python -m pytest -q --postgres-integration tests/test_tenant_authorization.py tests/test_marketing_integration.py tests/test_account_lifecycle.py tests/test_generation_quota.py
+          python -m scripts.check_generation_api
+          python -m pytest -q -s --postgres-integration \
+            tests/test_auth.py tests/test_tenant_migration.py tests/test_tenant_authorization.py \
+            tests/test_marketing_integration.py tests/test_account_lifecycle.py tests/test_generation_quota.py \
+            tests/browser_e2e.py tests/dev_setup_smoke.py
 
   frontend:
-    name: Frontend lint and production build
-    runs-on: ubuntu-latest
+    name: Frontend tests, lint and production build
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
       run:
@@ -91,5 +107,6 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      - run: node --test tests/*.test.mjs
       - run: npm run lint
       - run: npm run build

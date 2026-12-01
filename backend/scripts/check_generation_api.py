@@ -6,7 +6,7 @@ import sys
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.database import engine, get_db
+from app.core.database import get_db
 from app.main import app
 from app.models import (
     AccountActionToken, AuthRateLimitBucket, AuthSession, Business, Campaign, GeneratedContent,
@@ -15,6 +15,7 @@ from app.models import (
 from app.providers.gemini import get_text_provider
 from app.schemas.generation import TextPackage
 from scripts.diagnostic_auth import owner_client
+from scripts.isolated_database import diagnostic_connection
 
 
 class FakeProvider:
@@ -43,10 +44,8 @@ def row_counts(connection):
 def check_api(live=False):
     if live:
         raise RuntimeError("Rollback-only diagnostics require a fake provider")
-    if engine.dialect.name != "postgresql":
-        raise RuntimeError("Use the configured PostgreSQL database for this diagnostic")
     previous = app.dependency_overrides.copy()
-    with engine.connect() as connection:
+    with diagnostic_connection() as connection:
         outer = connection.begin()
         before = row_counts(connection)
 
@@ -119,7 +118,7 @@ def check_api(live=False):
     return 0
 
 
-if __name__ == "__main__":
+def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -130,8 +129,10 @@ if __name__ == "__main__":
     try:
         result = check_api(live=args.live)
     except Exception:
-        print("Generation API diagnostic failed. Check PostgreSQL, migrations, and application configuration.")
+        print("Generation API diagnostic failed. Check the disposable PostgreSQL test URL and migrations.")
         result = 1
-    finally:
-        engine.dispose()
-    raise SystemExit(result)
+    return result
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

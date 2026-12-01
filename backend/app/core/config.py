@@ -55,9 +55,6 @@ class Settings(BaseSettings):
     app_debug: bool = True
 
     database_url: str
-    redis_url: str
-
-    jwt_secret: str
     auth_trusted_origin: str | None = None
     auth_idle_timeout_seconds: int = Field(default=1800, gt=0)
     auth_absolute_timeout_seconds: int = Field(default=43200, gt=0)
@@ -71,7 +68,6 @@ class Settings(BaseSettings):
     auth_verification_limit: AuthRateLimit = AuthRateLimit(per_ip=20, per_account=5)
     auth_recovery_limit: AuthRateLimit = AuthRateLimit(per_ip=20, per_account=5)
     generation_limits: GenerationLimits = GenerationLimits()
-    openai_api_key: str = ""
     gemini_api_key: SecretStr = SecretStr("")
     gemini_model: str = Field(default="gemini-3.5-flash-lite", min_length=1)
     gemini_timeout_seconds: float = Field(default=90, gt=0, le=120)

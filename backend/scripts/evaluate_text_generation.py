@@ -10,12 +10,13 @@ from time import perf_counter
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.database import engine, get_db
+from app.core.database import get_db
 from app.main import app
 from app.providers.gemini import get_text_provider
 from app.schemas.generation import SavedTextGenerationResponse
 from scripts.check_generation_api import FakeProvider, row_counts
 from scripts.diagnostic_auth import owner_client
+from scripts.isolated_database import diagnostic_connection, test_database_url
 
 
 EVALUATION_DIR = Path(__file__).resolve().parents[1] / "evaluation"
@@ -36,11 +37,10 @@ def validate_capture(body, case):
 def evaluate(live=False):
     if live:
         raise RuntimeError("Rollback-only diagnostics require a fake provider")
-    if engine.dialect.name != "postgresql":
-        raise RuntimeError("Configure PostgreSQL before running this diagnostic")
+    test_database_url()
     cases = json.loads((EVALUATION_DIR / "cases.json").read_text(encoding="utf-8"))
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    output_path = EVALUATION_DIR / "runs" / f"{run_id}.json"
+    output_path = EVALUATION_DIR.parents[1] / "data" / "tmp" / "evaluation-runs" / f"{run_id}.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     report = {
         "run_id": run_id, "mode": "fake",
@@ -54,7 +54,7 @@ def evaluate(live=False):
         output_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     previous = app.dependency_overrides.copy()
-    with engine.connect() as connection:
+    with diagnostic_connection() as connection:
         outer = connection.begin()
         initial_counts = row_counts(connection)
 
@@ -121,5 +121,3 @@ if __name__ == "__main__":
     except Exception as exc:
         print("Evaluation could not complete:", type(exc).__name__)
         raise SystemExit(1)
-    finally:
-        engine.dispose()

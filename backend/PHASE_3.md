@@ -39,44 +39,11 @@
   and English packages. Connectivity is verified by the user's reported run.
   This establishes one successful sample, not a full quality/model evaluation.
 
-## Step 3: Gemini connection diagnostic
+## Step 3: historical Gemini connection diagnostic
 
-The application reads the existing project-root `.env` (one directory above
-`backend`). Add these settings while preserving its database and other entries:
-
-```dotenv
-GEMINI_API_KEY=your_key_here
-GEMINI_MODEL=gemini-3.5-flash-lite
-GEMINI_TIMEOUT_SECONDS=90
-```
-
-The key is a Pydantic `SecretStr`, masked when settings are represented or
-serialized. `.env` is already ignored by Git. Keep the actual key out of source,
-chat, screenshots, and logs.
-
-From `backend`, run:
-
-```powershell
-.venv/Scripts/python.exe -m scripts.check_gemini
-```
-
-This makes one generation attempt with retries disabled, using a fixed generic
-seat-belt prompt. It requests an Egyptian Arabic and an English text package,
-validates both against `TextPackage`, and prints the sample for human review.
-It does not query PostgreSQL or save campaign content. Provider exception details
-are suppressed so credentials and response bodies are not printed on failure.
-Successful structural validation does not establish dialect or factual quality.
-
-Google's [quickstart and structured-output examples](https://ai.google.dev/gemini-api/docs/get-started)
-were used for the SDK integration. The configured model is a development candidate,
-not a completed comparative model evaluation. Check your account's model access
-and quotas in AI Studio. Google's [pricing page](https://ai.google.dev/gemini-api/docs/pricing)
-lists free-tier access for this model; the project billing tier determines charges.
-
-Dependency changes: added `google-genai==2.30.1` and updated the `google-auth` pin
-to `2.62.0` to satisfy the SDK. Converted `requirements.txt` from UTF-16 to UTF-8,
-preserving other dependency entries. `pip check` reports no broken requirements
-in the installed environment. Existing Starlette/httpx deprecation warning remains.
+The original model and generation checks are archived. Current diagnostic
+commands stay offline and exit without creating a Gemini client.
+Use the [isolated verification workflow](../README.md#verification).
 
 ## Step 1: proposed requirements
 
@@ -282,7 +249,8 @@ approved-source preparation before claiming grounded output.
   history, and cascade deletion, then rolls back all diagnostic rows. PostgreSQL
   sequence values may advance; existing campaign/content values are preserved.
 
-From `backend`:
+The original verification commands used the disposable environment. Use the
+[current setup](../README.md#verification) before running these checks.
 
 ```powershell
 .venv/Scripts/python.exe -m pytest -q
@@ -291,8 +259,8 @@ From `backend`:
 .venv/Scripts/python.exe -m scripts.check_content_storage
 ```
 
-Current local PostgreSQL revision: `b7f23e8d10a4`. A fresh checkout/database needs
-`.venv/Scripts/python.exe -m alembic upgrade head` before generation storage is used.
+The storage increment introduced PostgreSQL revision `b7f23e8d10a4`. The current
+setup upgrades through the latest head.
 Do not downgrade the development database to repeat migration tests: downgrading
 the new revision deletes generated content/history.
 
@@ -366,23 +334,10 @@ idempotency mechanism yet; avoid blindly retrying a generation request.
 
 ### Repeatable PostgreSQL diagnostic
 
-From `backend`, run:
-
-```powershell
-.venv/Scripts/python.exe -m scripts.check_generation_api
-```
-
-This uses the real app routes and PostgreSQL with a fake provider. To make one
-live Gemini call instead, explicitly run:
-
-```powershell
-.venv/Scripts/python.exe -m scripts.check_generation_api --live
-```
-
-Both modes create a temporary campaign inside an outer transaction, verify
-generation/retrieval/cascade deletion, and roll back diagnostic rows. Sequence
-values may advance. This uses FastAPI's in-process HTTP test client; a manual
-Swagger run is still useful to verify the currently running Uvicorn process.
+Follow the [disposable PostgreSQL workflow](../README.md#disposable-postgresql-and-browser-tests).
+The API and storage diagnostics use real app routes and PostgreSQL with a fake
+provider. They require the explicit test URL and roll back diagnostic rows.
+Sequence values in that disposable database may advance.
 
 Automated tests forbid live Gemini clients and use isolated SQLite storage.
 They cover all three language selections, history, retrieval/pagination/cascade,
@@ -431,22 +386,15 @@ so the previous Interactions method was not established as the sole cause.
 Tested `gemini-3.5-flash-lite`, which the account also listed as available, using
 a temporary diagnostic model override. The live PostgreSQL/API diagnostic passed:
 generation 201, retrieval 200, and deletion checks 204/404. All temporary records
-were rolled back. Set the local `.env` and application default model to this tested
-candidate; retained the 90-second timeout and disabled automatic retries.
+were rolled back. At the time, development selected this model and retained the
+90-second timeout with retries disabled.
 Model availability and one successful request do not guarantee future availability
 or campaign quality; human review/evaluation remains necessary.
 
 The adapter now uses the SDK's public `models.generate_content` method with
 structured JSON output and low thinking effort, and rejects truncated outputs.
-The standalone `check_gemini` diagnostic reuses this adapter to prevent its request
-path drifting from the application. Existing routes, language fields, and database
-schema are unchanged.
-
-Documentation consulted: [GenerateContent API](https://ai.google.dev/api/generate-content),
-[Gemini troubleshooting](https://ai.google.dev/gemini-api/docs/troubleshooting), and
-[thinking configuration](https://ai.google.dev/gemini-api/docs/thinking).
-Safe model-availability check: `.venv/Scripts/python.exe -m scripts.check_gemini_models`.
-The API diagnostic accepts `--model` for testing alternatives without editing `.env`.
+The standalone Gemini and model diagnostics now remain offline. Use the
+[isolated fake workflow](../README.md#verification) for current checks.
 
 ## Draft editing and review increment
 

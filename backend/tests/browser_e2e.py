@@ -52,12 +52,12 @@ class FrontendFiles(StaticFiles):
 
 
 @contextmanager
-def serve_loopback(test_app, cert, key, monkeypatch):
+def serve_loopback(test_app, cert, key, monkeypatch, *, port=0, trusted_origin=None):
     with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
+        listener.bind(("127.0.0.1", port))
         listener.listen()
         url = f"https://127.0.0.1:{listener.getsockname()[1]}"
-        monkeypatch.setattr(settings, "auth_trusted_origin", url)
+        monkeypatch.setattr(settings, "auth_trusted_origin", trusted_origin or url)
         server = uvicorn.Server(uvicorn.Config(
             test_app, lifespan="off", access_log=False, log_level="warning",
             timeout_graceful_shutdown=5, proxy_headers=False,
@@ -101,12 +101,7 @@ def seed_browser_accounts(engine):
                         domain="traffic_safety", language="both", status="draft"))
 
 
-def test_browser_workflows(request, provider, monkeypatch, tmp_path):
-    if not request.config.getoption("--postgres-integration"):
-        pytest.fail("Use --postgres-integration with the dedicated test database for browser tests.")
-    browser_cli = FRONTEND / "node_modules" / "@playwright" / "test" / "cli.js"
-    if not browser_cli.is_file():
-        pytest.fail("Run npm ci in frontend to install the browser test runner.")
+def make_test_certificate(tmp_path):
     openssl = shutil.which(os.environ.get("MARKETPILOT_TEST_OPENSSL", "openssl"))
     if not openssl:
         pytest.fail("Set MARKETPILOT_TEST_OPENSSL to the OpenSSL executable for ephemeral browser test TLS.")
@@ -116,7 +111,16 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
         "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
         "-out", str(cert), "-keyout", str(key),
     ], check=True, capture_output=True, timeout=20)
+    return cert, key
 
+
+def test_browser_workflows(request, provider, monkeypatch, tmp_path):
+    if not request.config.getoption("--postgres-integration"):
+        pytest.fail("Use --postgres-integration with the dedicated test database for browser tests.")
+    browser_cli = FRONTEND / "node_modules" / "@playwright" / "test" / "cli.js"
+    if not browser_cli.is_file():
+        pytest.fail("Run npm ci in frontend to install the browser test runner.")
+    cert, key = make_test_certificate(tmp_path)
     config, engine = request.getfixturevalue("postgres_migration_db")
     with engine.connect() as connection:
         schema = connection.dialect.default_schema_name

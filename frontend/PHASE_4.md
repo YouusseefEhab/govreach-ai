@@ -65,11 +65,8 @@ Implement and verify one step at a time, explaining changes before proceeding.
 - Use React Router for navigation and TanStack Query for API reads/mutations.
 - Extend the existing `src/services/api.ts` instead of creating competing clients.
 - Add TypeScript types matching campaign and persisted-content API responses.
-- Configure `VITE_API_BASE_URL` in a frontend `.env.example`. This is a public URL;
-  Gemini keys, database credentials, and backend secrets remain server-side.
-- Standardize on `http://localhost:5173` during local development, matching existing
-  CORS. If `127.0.0.1` or another port is needed, explicitly align the backend
-  allowed origin rather than adding an unrestricted wildcard.
+- Use relative API URLs through the [local HTTPS proxy](../README.md#local-https).
+  Keep provider keys, database credentials, and backend secrets server-side.
 - Handle JSON errors, FastAPI 422 field errors, network failures, and missing data
   centrally. Show useful user messages without stack traces or credentials.
 - Scope lint to `src` and relevant project configuration files, excluding dependencies.

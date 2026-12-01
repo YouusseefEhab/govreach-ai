@@ -10,6 +10,13 @@ from app.core.security import normalize_email, validate_mailbox
 _COMMON_PASSWORDS = {"password12345678", "123456789012345", "qwertyuiop12345", "correcthorsebatterystaple", "letmeinletmeinletmein"}
 
 
+def validate_password_strength(password: str, normalized_email: str | None) -> None:
+    obvious = password.strip().casefold()
+    if (not obvious or len(set(password)) == 1 or obvious in _COMMON_PASSWORDS or obvious == normalized_email
+            or any(category(char) in {"Cc", "Cs"} for char in password)):
+        raise ValueError("Choose a stronger password")
+
+
 class LoginRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -35,11 +42,7 @@ class AccountActionConfirmation(AccountEmailRequest):
     @field_validator("password")
     @classmethod
     def validate_password(cls, value: SecretStr, info: ValidationInfo) -> SecretStr:
-        password = value.get_secret_value()
-        obvious = password.strip().casefold()
-        if (not obvious or len(set(password)) == 1 or obvious in _COMMON_PASSWORDS or obvious == info.data.get("email")
-                or any(category(char) in {"Cc", "Cs"} for char in password)):
-            raise ValueError("Choose a stronger password")
+        validate_password_strength(value.get_secret_value(), info.data.get("email"))
         return value
 
 

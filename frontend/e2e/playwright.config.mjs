@@ -7,7 +7,7 @@ if (!/^https:\/\/127\.0\.0\.1:[1-9][0-9]*$/.test(baseURL ?? '') || !/^[a-f0-9]{3
 }
 
 const channel = process.env.MARKETPILOT_E2E_BROWSER ?? 'chrome'
-if (!['chrome', 'msedge'].includes(channel)) throw new Error('Select the installed chrome or msedge browser.')
+if (!['chrome', 'msedge', 'chromium'].includes(channel)) throw new Error('Select chrome, msedge, or Playwright chromium.')
 
 export default defineConfig({
   testDir: '.',

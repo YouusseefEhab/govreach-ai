@@ -11,7 +11,15 @@ from dotenv import dotenv_values
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXCLUDED_PARTS = {"node_modules", ".venv", ".venv-ci", "__pycache__", ".pytest_cache", "dist", ".git"}
+EXCLUDED_PARTS = {
+    "node_modules", ".venv", "venv", ".venv-ci", "__pycache__", ".pytest_cache", "dist", ".git",
+    ".certs", ".direnv", "secrets", "db-backups", "backups",
+}
+PRIVATE_NAMES = {".envrc", ".pgpass", "pgpass.conf", "service-account.json"}
+PRIVATE_SUFFIXES = (
+    ".pem", ".key", ".crt", ".cer", ".pfx", ".p12", ".dump", ".pgdump", ".backup",
+    ".sql.gz", ".dump.sql", ".backup.sql", ".sqlite", ".sqlite3", ".db", ".secret.json",
+)
 TOKEN_PATTERNS = [
     re.compile(rb"AIza[0-9A-Za-z_-]{30,}"),
     re.compile(rb"ghp_[0-9A-Za-z]{30,}"),
@@ -19,6 +27,17 @@ TOKEN_PATTERNS = [
     re.compile(rb"sk-proj-[0-9A-Za-z_-]{20,}"),
     re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
 ]
+
+
+def is_excluded(path: Path) -> bool:
+    name = path.name.lower()
+    return (
+        bool({part.lower() for part in path.parts} & EXCLUDED_PARTS) or
+        name in PRIVATE_NAMES or name.endswith(PRIVATE_SUFFIXES) or
+        (name.startswith("client_secret_") and name.endswith(".json")) or
+        (name.startswith(".env") and name != ".env.example") or
+        path.parts[:2] in {("data", "raw"), ("data", "processed"), ("data", "tmp")}
+    )
 
 
 def main():
@@ -35,7 +54,7 @@ def main():
     findings = []
     for name in paths:
         path = Path(name)
-        if set(path.parts) & EXCLUDED_PARTS or (path.name.startswith(".env") and path.name != ".env.example"):
+        if is_excluded(path):
             findings.append((name, "excluded local file"))
             continue
         absolute = ROOT / path

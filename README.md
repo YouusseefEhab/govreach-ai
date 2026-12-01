@@ -3,14 +3,15 @@
 [![CI](https://github.com/YouusseefEhab/govreach-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/YouusseefEhab/govreach-ai/actions/workflows/ci.yml)
 
 MarketPilot AI is a graduation-project prototype for an AI-powered marketing
-agency platform for small businesses. The current workflow manages traffic-safety
-awareness campaigns and generates drafts in Egyptian Arabic and English.
+agency platform for small businesses. It supports marketing and legacy
+traffic-safety campaigns, with Egyptian Arabic and English drafts verified
+through the fake-provider workflows.
 Generated content stays in draft until reviewed. Approval does not publish it or
 imply government endorsement.
 
 ## Current capabilities
 
-- Campaign CRUD with pagination and validation.
+- Tenant-scoped campaign CRUD with pagination and validation.
 - Five-field text packages in Egyptian Arabic, English, or both.
 - Curated WHO summaries supplied to generation, with stored source provenance.
 - Generation history and original campaign/request snapshots.
@@ -19,17 +20,15 @@ imply government endorsement.
 
 The React frontend provides an English/Arabic interface with RTL layout in Arabic.
 It supports campaign creation and listing, text generation, history, draft editing,
-and review. The backend requires a signed-in tenant for campaign operations.
-The current frontend needs the sign-in and business selection work planned for
-Phase 2A.6 before it can use those operations.
+and review. The frontend restores a session and offers verified business
+selection. The backend authorizes each private request against current
+membership and role.
 
 ## Legacy GovReach identifiers
 
-- Docker retains `govreach-postgres` and `govreach-redis`. Local PostgreSQL
-  retains the `govreach` database and user and their matching development
-  credentials so existing environments and connection strings still work.
-- CI retains the `govreach_test` PostgreSQL user and database. The CI badge
-  still points to the existing `YouusseefEhab/govreach-ai` GitHub repository.
+- Docker retains `govreach-postgres` and optional `govreach-redis`. Local
+  PostgreSQL retains the `govreach` database and user for existing setups.
+- The CI badge points to the existing `YouusseefEhab/govreach-ai` GitHub repository.
 - The archived graduation plan, Phase 3 evaluation, Phase 4 plan, and original
   seal files retain the former branding as project history. The existing
   `/logo.png` URL still serves the original seal for direct references. The
@@ -41,7 +40,7 @@ Phase 2A.6 before it can use those operations.
 | --- | --- |
 | API | Python 3.12, FastAPI, Pydantic |
 | Database | PostgreSQL 16, SQLAlchemy, Alembic |
-| AI | Google Gemini API and official Python SDK |
+| AI | Fake providers for verification, with live Gemini disabled |
 | Frontend | React, TypeScript, Vite |
 | Verification | pytest, API diagnostics, build/lint |
 
@@ -52,74 +51,143 @@ flowchart LR
   Services --> Repos[Repositories]
   Repos --> DB[(PostgreSQL)]
   Services --> Sources[Curated source catalogue]
-  Services --> Adapter[Gemini adapter]
-  Adapter --> Gemini[Gemini API]
+  Services --> Adapter[Text-provider interface]
 ```
 
-Redis is provisioned for future work; the current synchronous text pipeline does
-not use a background worker.
+Redis is an optional legacy Compose service. Sessions, authentication rate limits,
+and generation reservations use PostgreSQL. The default stack starts PostgreSQL only.
 
-## Local setup
+## Windows 11 development setup
 
-Install Python 3.12, Node.js 24, npm, and Docker Desktop with Linux containers.
-From the repository root in PowerShell:
+Install Git for Windows, Python 3.12, Node.js 24 with npm, and Docker Desktop with
+Linux containers. Open PowerShell and confirm `py -3.12 --version`,
+`node --version`, `npm.cmd --version`, and `docker compose version`.
 
 ```powershell
-Copy-Item .env.example .env
-docker compose up -d postgres redis
+git clone --branch feature/marketpilot-phase2 https://github.com/YouusseefEhab/govreach-ai.git marketpilot-ai
+Set-Location marketpilot-ai
+# For a fresh checkout only. Preserve an existing .env and database.
+if (-not (Test-Path -LiteralPath '.env')) {
+    $localDbPassword = [guid]::NewGuid().ToString('N')
+    $template = Get-Content -LiteralPath '.env.example' -Raw
+    [IO.File]::WriteAllText((Join-Path $PWD '.env'), $template.Replace('replace-local-db-password', $localDbPassword))
+    Remove-Variable localDbPassword, template
+}
+docker compose up -d postgres
+docker compose exec -T postgres pg_isready -U govreach -d govreach
 ```
 
-Copy the example only on a fresh checkout and preserve an existing `.env`.
-Live Gemini is disabled. Use the fake-provider test and diagnostic workflows. Compose credentials are
-development examples, not deployment secrets.
+Run the readiness check again if PostgreSQL is still starting. The developer
+service listens on `127.0.0.1:5432`. The template uses the same URL-safe password
+in `MARKETPILOT_DEV_DB_PASSWORD` and `DATABASE_URL`. Compose applies its
+password only when it creates a new database volume. Keep the connection string
+for an existing volume. Use `docker compose --profile legacy up -d redis` only
+for separate legacy work that needs Redis.
 
-Start the backend:
+From the repository root, install the pinned dependencies, apply migrations to
+your development database, and privately provision a local account. The account
+command prompts for a mailbox and passphrase, refuses non-local targets, and
+leaves existing accounts intact.
 
 ```powershell
-cd backend
+Set-Location backend
 py -3.12 -m venv .venv
-.venv/Scripts/python.exe -m pip install -r requirements-dev.txt -c constraints.txt
-.venv/Scripts/python.exe -m alembic upgrade head
-# See the local HTTPS setup below before starting Uvicorn.
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt -c constraints.txt
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m alembic current
+.\.venv\Scripts\python.exe -m scripts.provision_local_owner
+Set-Location ..\frontend
+npm.cmd ci
+Set-Location ..
 ```
 
-On Linux/macOS use
-`python3.12 -m venv .venv` and `.venv/bin/python`. Runtime dependencies are in
-`requirements.txt`; `constraints.txt` records the tested development environment.
+Use the venv executable directly. This avoids a PowerShell activation-policy
+change. For Linux or macOS, use `python3.12 -m venv .venv` and
+`.venv/bin/python`.
 
 ### Local HTTPS
 
-Use a trusted local development certificate with `IP:127.0.0.1` in its
-subject alternative names. Keep the certificate, key, and issuing CA file
-outside the checkout. Your browser must trust the development CA. Configure
-Uvicorn in the backend terminal with the certificate and matching private key.
+Each developer uses a personal development CA and loopback certificate. Install
+[mkcert](https://github.com/FiloSottile/mkcert) on Windows with
+`winget install --exact --id FiloSottile.mkcert`, then open a new PowerShell.
+Run the following once per workstation.
 
 ```powershell
+$tlsDir = Join-Path $env:LOCALAPPDATA 'MarketPilot\tls'
+$env:CAROOT = Join-Path $tlsDir 'ca'
+New-Item -ItemType Directory -Force -Path $tlsDir, $env:CAROOT | Out-Null
+mkcert -install
+mkcert -cert-file (Join-Path $tlsDir 'loopback.pem') -key-file (Join-Path $tlsDir 'loopback-key.pem') 127.0.0.1
+```
+
+Keep CA and key files outside the checkout. The certificate needs an
+`IP:127.0.0.1` subject alternative name. Browser trust comes from the installed
+development CA. Node separately needs that CA in `NODE_EXTRA_CA_CERTS`.
+
+From the repository root in the backend terminal:
+
+```powershell
+$tlsDir = Join-Path $env:LOCALAPPDATA 'MarketPilot\tls'
 $env:AUTH_TRUSTED_ORIGIN = 'https://127.0.0.1:8443'
 $env:AUTH_REGISTRATION_ENABLED = 'false'
-$env:MARKETPILOT_DEV_TLS_CERT = Read-Host 'Path to your development TLS certificate'
-$env:MARKETPILOT_DEV_TLS_KEY = Read-Host 'Path to your development TLS private key'
-.venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8444 --no-proxy-headers --ssl-certfile $env:MARKETPILOT_DEV_TLS_CERT --ssl-keyfile $env:MARKETPILOT_DEV_TLS_KEY
+Set-Location backend
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8444 --no-proxy-headers --ssl-certfile (Join-Path $tlsDir 'loopback.pem') --ssl-keyfile (Join-Path $tlsDir 'loopback-key.pem')
 ```
 
-In the frontend terminal, set the same certificate and key paths. Point Node
-at their trusted issuing CA before starting Vite.
+From the repository root in a second terminal:
 
 ```powershell
-cd frontend
-npm ci
-$env:MARKETPILOT_DEV_TLS_CERT = Read-Host 'Path to your development TLS certificate'
-$env:MARKETPILOT_DEV_TLS_KEY = Read-Host 'Path to your development TLS private key'
-$env:NODE_EXTRA_CA_CERTS = Read-Host 'Path to the issuing development CA certificate'
-npm run dev
+$tlsDir = Join-Path $env:LOCALAPPDATA 'MarketPilot\tls'
+$env:MARKETPILOT_DEV_TLS_CERT = Join-Path $tlsDir 'loopback.pem'
+$env:MARKETPILOT_DEV_TLS_KEY = Join-Path $tlsDir 'loopback-key.pem'
+$env:NODE_EXTRA_CA_CERTS = Join-Path $tlsDir 'ca\rootCA.pem'
+Set-Location frontend
+npm.cmd run dev
 ```
 
-Open [MarketPilot AI](https://127.0.0.1:8443). Vite accepts the exact loopback
-host and proxies the API over verified TLS to the fixed loopback Uvicorn
-listener. It strips forwarding headers. The application sees the loopback peer
-for dev rate limiting. Use [FastAPI docs](https://127.0.0.1:8444/docs) to inspect
-the schema. Browser authentication uses the frontend origin on port 8443, and
-an existing verified account in the private development environment.
+Open [MarketPilot AI](https://127.0.0.1:8443), sign in, and create your business.
+Vite only accepts the exact loopback host and proxies relative API URLs to
+Uvicorn on port 8444 using validated TLS. It strips forwarding headers. The
+backend sees the loopback peer for rate limiting. Use
+[FastAPI docs](https://127.0.0.1:8444/docs) to inspect the schema and send
+authenticated browser requests through the frontend origin. Live generation
+returns a controlled error. Use the fake workflow under [Verification](#verification)
+to exercise generation.
+
+| Symptom | Check |
+| --- | --- |
+| Docker cannot connect or port 5432 is occupied | Start Docker Desktop and inspect `docker compose ps`. Preserve the existing volume and identify the process using the port. |
+| PostgreSQL rejects the login | Check that `DATABASE_URL` matches the password of the initialized volume. Changing a Compose environment value does not rotate a database password. |
+| Browser shows a certificate error or Vite returns 502 | Verify the loopback SAN, matching key, browser CA trust, backend port 8444, and `NODE_EXTRA_CA_CERTS` in the terminal that started Vite. |
+| Login returns 403 | Check the exact `https://127.0.0.1:8443` origin and use the Vite frontend. |
+| Login has no eligible account | Provision the private local account after migrations. Signup is closed by default. |
+
+### Configuration reference
+
+| Environment | Database and HTTPS | Accounts and generation |
+| --- | --- | --- |
+| Developer-local | Root `.env`, loopback Compose PostgreSQL, personal local CA, exact Vite origin | Private local account provisioning, signup and SMTP off, live Gemini disabled |
+| Isolated test / CI | SQLite by default. Explicit `MARKETPILOT_TEST_DATABASE_URL` selects disposable PostgreSQL. Browser tests use an ephemeral certificate and loopback services | Synthetic accounts and fake AI and mail. The proxy smoke refuses the developer database |
+| Restricted pilot | Separate PostgreSQL, an approved HTTPS origin, a trusted proxy, and operator-managed secrets | Signup stays off until explicitly approved. Optional enablement requires a validated allowlist and a reviewed delivery configuration. Paid generation remains disabled |
+| Production | Separate managed database, TLS termination, trusted proxy identity, backups, and secret management | Signup off by default. Production readiness and paid generation require separate approval |
+
+`DATABASE_URL` is required by the API and Alembic. Set
+`AUTH_TRUSTED_ORIGIN` before serving browser authentication. Settings are read
+from the project-root `.env`, and process variables take precedence. Redis, JWT,
+and OpenAI variables are legacy entries which can be omitted. Existing files
+containing them continue to load.
+
+| Optional backend settings | Purpose and defaults |
+| --- | --- |
+| `AUTH_IDLE_TIMEOUT_SECONDS`, `AUTH_ABSOLUTE_TIMEOUT_SECONDS` | 1800 and 43200 seconds. Idle must not exceed absolute. |
+| `AUTH_REGISTRATION_ENABLED`, `AUTH_PILOT_EMAILS` | `false` and an empty JSON array. An enabled pilot needs an explicit allowlist. |
+| `AUTH_SMTP` | Unset by default. A pilot JSON object uses `host`, `port` (465 by default), `sender`, `username`, and `password`. Source mail credentials outside the repository through approved secret management. |
+| `AUTH_VERIFICATION_TTL_SECONDS`, `AUTH_RESET_TTL_SECONDS` | 1800 and 900 seconds. |
+| `AUTH_LOGIN_LIMIT`, `AUTH_REGISTRATION_LIMIT`, `AUTH_VERIFICATION_LIMIT`, `AUTH_RECOVERY_LIMIT` | Optional JSON objects using `window_seconds`, `per_ip`, and `per_account`. See [authentication](#authentication-and-tenant-access) for defaults. |
+| `GENERATION_LIMITS` | Optional JSON object. See [generation limits](#generation-limits-and-cost-reservations). |
+| `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_TIMEOUT_SECONDS`, `GEMINI_COST_BOUND` | Keep the key empty and the cost bound unset. These settings cannot enable live dispatch. |
+
+The Compose file and local provisioning command are for loopback development.
 
 ## API overview
 
@@ -380,94 +448,110 @@ shared authentication rate limits.
 
 ## Verification
 
+From `backend`, run the default test suite and dependency check. This suite
+starts with isolated SQLite configuration and ignores the developer dotenv.
+
 ```powershell
-# From backend: isolated tests, with no live Gemini calls
-.venv/Scripts/python.exe -m pytest -q
-
-# Optional PostgreSQL checks using temporary records and a fake provider
-.venv/Scripts/python.exe -m alembic check
-.venv/Scripts/python.exe -m scripts.check_generation_api
-
-# From frontend
-npm run lint
-npm run build
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m pip check
 ```
 
-Diagnostics use a fake provider and roll back test rows. Captured IDs are
-temporary. The authenticated API refuses live Gemini generation.
-
-### Isolated PostgreSQL integration tests
-
-The default pytest run uses SQLite. The optional PostgreSQL mode runs the same
-nine marketing scenarios against a pre-created local database named
-`marketpilot_integration_test`. Each test upgrades its own uniquely named
-schema through Alembic, checks the revision, and removes that schema afterward.
-The tests use a fake text provider.
-
-For one-time setup in PowerShell, run the following against the existing
-`govreach-postgres` container. The read-only catalog check confirms the
-maintenance connection, the development database, and the absence of the test
-database before creation.
+From `frontend`:
 
 ```powershell
-$marketPilotDatabaseCheck = docker exec govreach-postgres psql -X -w -U govreach -d postgres -v ON_ERROR_STOP=1 -At -c "SELECT current_database(), current_user, EXISTS (SELECT FROM pg_database WHERE datname = 'govreach'), EXISTS (SELECT FROM pg_database WHERE datname = 'marketpilot_integration_test');"
-if ($LASTEXITCODE -ne 0 -or $marketPilotDatabaseCheck -ne 'postgres|govreach|t|f') {
-    throw "Database setup stopped. Confirm the connection and check for an existing test database."
-}
-docker exec govreach-postgres psql -X -w -U govreach -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE marketpilot_integration_test WITH OWNER govreach TEMPLATE template0;"
-if ($LASTEXITCODE -ne 0) { throw "Could not create the dedicated test database." }
+node --test tests/*.test.mjs
+npm.cmd run lint
+npm.cmd run build
 ```
 
-If the name already exists, stop the setup and confirm that it belongs to this
-test workflow before using it. The test runner never creates or drops the
-database itself.
+Build runs TypeScript first and writes ignored output. From the repository root,
+run `.\backend\.venv\Scripts\python.exe scripts\check_repository.py`.
+The scanner checks Git candidates and rejects staged local credentials and
+backup file types before reading them as source. Keep local backups in
+`db-backups/` or outside the checkout.
 
-From `backend`, supply the local PostgreSQL login password when prompted.
-The URL template is
-`postgresql+psycopg://govreach:<encoded-password>@127.0.0.1:5432/marketpilot_integration_test`.
+### Disposable PostgreSQL and browser tests
+
+Use a separate PostgreSQL 16 container and the exact database name
+`marketpilot_integration_test`. Run the following from the repository root in
+a test terminal. It creates a new named container with a random loopback port.
+It stops only the container ID it created. The developer Compose database and
+volumes are separate from this procedure.
 
 ```powershell
+$testName = "marketpilot-test-$([guid]::NewGuid().ToString('N'))"
+$testId = docker run -d --rm --name $testName --publish '127.0.0.1::5432' --env POSTGRES_USER=marketpilot_test --env POSTGRES_PASSWORD=isolated-test-only --env POSTGRES_DB=marketpilot_integration_test postgres:16
+if ($LASTEXITCODE -ne 0 -or $testId -notmatch '^[a-f0-9]{64}$') { throw 'Could not start disposable PostgreSQL.' }
 try {
-    $marketPilotTestPassword = Read-Host 'Local PostgreSQL password for govreach' -AsSecureString
-    $marketPilotTestEncoded = [Uri]::EscapeDataString([Net.NetworkCredential]::new('', $marketPilotTestPassword).Password)
-    $env:MARKETPILOT_TEST_DATABASE_URL = "postgresql+psycopg://govreach:${marketPilotTestEncoded}@127.0.0.1:5432/marketpilot_integration_test"
-    .venv/Scripts/python.exe -m pytest -q --postgres-integration tests/test_marketing_integration.py
+    $binding = docker port $testId '5432/tcp'
+    if ($LASTEXITCODE -ne 0 -or $binding -notmatch '^127\.0\.0\.1:(\d+)$') { throw 'Expected a loopback test port.' }
+    $testPort = $Matches[1]
+    $ready = $false
+    for ($attempt = 0; $attempt -lt 30 -and -not $ready; $attempt++) {
+        docker exec $testId pg_isready -h 127.0.0.1 -U marketpilot_test -d marketpilot_integration_test | Out-Null
+        $ready = $LASTEXITCODE -eq 0
+        if (-not $ready) { Start-Sleep -Seconds 1 }
+    }
+    if (-not $ready) { throw 'Disposable PostgreSQL is still unavailable.' }
+    $env:MARKETPILOT_TEST_DATABASE_URL = "postgresql+psycopg://marketpilot_test:isolated-test-only@127.0.0.1:${testPort}/marketpilot_integration_test"
+    Push-Location backend
+    try {
+        .\.venv\Scripts\python.exe -m pytest -q -s --postgres-integration tests/test_auth.py tests/test_tenant_migration.py tests/test_tenant_authorization.py tests/test_marketing_integration.py tests/test_account_lifecycle.py tests/test_generation_quota.py tests/browser_e2e.py tests/dev_setup_smoke.py
+        if ($LASTEXITCODE -ne 0) { throw 'Isolated verification failed.' }
+    } finally {
+        Pop-Location
+    }
 } finally {
     Remove-Item Env:MARKETPILOT_TEST_DATABASE_URL -ErrorAction SilentlyContinue
-    Remove-Variable marketPilotTestPassword, marketPilotTestEncoded -ErrorAction SilentlyContinue
+    docker stop --time 5 $testId | Out-Null
 }
 ```
 
-PostgreSQL mode requires the separate test URL with a loopback host, explicit
-user and port, and the exact test database name. Query parameters and other
-database names are rejected. The workflow verifies the database and schema on
-the server before migrating and scopes cleanup to the schema created by the test.
+The test URL must use `postgresql+psycopg`, an explicit user and port, a
+loopback host, and the exact test database name. Query parameters are rejected.
+Each PostgreSQL fixture validates the connected database and its new test schema
+before migrating. Fixture cleanup removes the schema it created.
 
-### Browser end-to-end tests
-
-Install the frontend dev dependencies with `npm ci` from `frontend`. The suite
-uses Playwright with an installed Google Chrome browser. To use Microsoft Edge,
-set `$env:MARKETPILOT_E2E_BROWSER = 'msedge'` for the run.
-OpenSSL must be on `PATH` or selected explicitly. On Windows, for example, use
-the OpenSSL executable bundled with Git for Windows if available.
-
-With the dedicated PostgreSQL database prepared, use the PowerShell block above
-to set the test URL. Replace its pytest command with this command from `backend`.
+For browser tests, install frontend dependencies and an installed Chrome or
+Edge. Chrome is the default. Use `$env:MARKETPILOT_E2E_BROWSER = 'msedge'`
+in PowerShell to select Edge. The harness also
+accepts `chromium` after installing Playwright's bundled Chromium. OpenSSL must
+be available. If Git for Windows provides it, use:
 
 ```powershell
-$env:MARKETPILOT_TEST_OPENSSL = 'C:\Program Files\Git\usr\bin\openssl.exe' # if needed
-.venv/Scripts/python.exe -m pytest -q -s --postgres-integration tests/browser_e2e.py
+$env:MARKETPILOT_TEST_OPENSSL = 'C:\Program Files\Git\usr\bin\openssl.exe'
 ```
 
-The harness builds React into a temporary directory and serves it with the real
-FastAPI routes over HTTPS on a random loopback port. Playwright accepts the
-ephemeral self-signed certificate in the isolated test context. The harness
-verifies a fresh migrated PostgreSQL schema and server-side fake mail and text
-providers before Playwright proceeds. Test users have real session cookies and
-memberships. Browser requests to other origins are blocked. Delay tests hold
-real API responses, and the fixture shuts down the server and removes its schema
-after the run. Browser results and builds are written under pytest's temporary
-directory.
+Set the browser and OpenSSL variables before running the disposable container
+block. GitHub Actions installs bundled Chromium on Ubuntu and runs the browser
+and proxy tests with PostgreSQL and fake AI and mail. The browser suite covers
+session expiry, BFCache, tenant switching, review, and request races. The test
+HTTPS certificate and browser results stay in pytest's temporary directory.
+
+### Clean-checkout smoke
+
+Use the disposable PostgreSQL block above, with the local Vite and Uvicorn
+servers stopped. Replace its pytest invocation with:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q -s --postgres-integration tests/test_setup_configuration.py tests/dev_setup_smoke.py
+```
+
+The smoke parses a copy of the root template, migrates a new PostgreSQL schema
+to `f42bc913a6e0`, and starts temporary FastAPI and Vite listeners on ports
+8444 and 8443. It checks TLS trust through the real proxy, the health endpoint,
+closed registration, authenticated business and campaign creation, and fake
+bilingual generation. It refuses occupied ports and confirms a per-run marker
+before sending authenticated requests. The fixture stops its processes and
+removes its schema and temporary TLS files.
+
+The standalone API diagnostic and evaluation scripts also require the explicit
+test database URL. To run them, set both `DATABASE_URL` and
+`MARKETPILOT_TEST_DATABASE_URL` to the disposable test URL in a test terminal.
+Run Alembic against that verified disposable target, then use
+`python -m scripts.check_generation_api` from the backend venv. The diagnostic
+uses fake generation and rolls back test rows. New fake evaluation captures stay
+under the ignored `data/tmp/evaluation-runs/` directory.
 
 ## Evaluation and limitations
 

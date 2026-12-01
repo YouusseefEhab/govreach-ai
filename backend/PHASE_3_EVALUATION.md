@@ -30,17 +30,11 @@ of saved/retrieved responses. Temporary rows were rolled back; existing campaign
 and content counts were unchanged. Sequence values may advance. Captured content
 IDs are therefore evidence identifiers, not persistent IDs usable in Swagger.
 
-Repeat from `backend`:
-
-```powershell
-.venv/Scripts/python.exe -m pytest -q
-.venv/Scripts/python.exe -m scripts.evaluate_text_generation --live
-```
-
-The second command makes three paid/free-tier-quota requests according to the
-project's billing tier. It saves a new timestamped capture without overwriting
-earlier evidence. Run without `--live` to test the capture with a fake provider;
-fake outputs must not be used as model-quality evidence.
+The live run above is historical. Current evaluation captures run with a fake
+provider on the [disposable PostgreSQL target](../README.md#disposable-postgresql-and-browser-tests).
+They exercise technical checks and write to the ignored local evaluation
+directory. The archived capture remains the source for the model observations
+below.
 
 ## Technical results
 
