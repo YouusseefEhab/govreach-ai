@@ -12,6 +12,7 @@ from app.api.dependencies.auth import CurrentSession, DatabaseSession, require_c
 from app.models import Campaign
 from app.repositories import campaign as campaigns
 from app.services.auth import AuthContext, InvalidSession
+from app.services.provider_input import CredentialScanError, contains_credential
 from app.services.tenant import BusinessNotFound, PermissionDenied, TenantContext, get_tenant, require_role
 
 
@@ -28,6 +29,12 @@ class PrivateRoute(APIRoute):
             try:
                 response = await handle(request)
             except RequestValidationError as exc:
+                try:
+                    credential = contains_credential(exc.errors())
+                except CredentialScanError:
+                    raise HTTPException(422, "Request could not be safely validated.", headers=no_store) from None
+                if credential:
+                    raise HTTPException(422, "Remove credential-like text from the request.", headers=no_store) from None
                 response = await request_validation_exception_handler(request, exc)
             except InvalidSession:
                 raise HTTPException(401, "Authentication required.", headers=no_store) from None

@@ -36,7 +36,14 @@ Provider = Annotated[TextProvider, Depends(get_text_provider)]
         "stored target audience when audience is omitted. Legacy campaigns require audience. "
         "Human review is required. Each call creates a generation and may consume provider quota or credits."
     ),
-    responses={502: {"description": "Invalid provider output"},
+    responses={429: {
+                   "description": "Generation quota, concurrency cap or spend ceiling reached",
+                   "headers": {"Retry-After": {
+                       "description": "Seconds until the next UTC day for daily quota denials",
+                       "schema": {"type": "integer", "minimum": 1},
+                   }},
+               },
+               502: {"description": "Invalid provider output"},
                503: {"description": "Provider or storage unavailable"}, 504: {"description": "Provider timeout"}},
 )
 def generate_text(
@@ -55,7 +62,8 @@ def generate_text(
         ]
         raise RequestValidationError(errors) from None
     except GenerationError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=headers) from None
 
 
 @router.get("/campaigns/{campaign_id}/contents", response_model=list[StoredContentResponse])

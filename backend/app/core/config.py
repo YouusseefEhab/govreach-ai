@@ -25,6 +25,30 @@ class AuthSMTP(BaseModel):
     password: SecretStr = Field(min_length=1)
 
 
+class GenerationLimits(BaseModel):
+    model_config = SettingsConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    user_requests_per_day: int = Field(default=20, gt=0, le=10000, strict=True)
+    business_requests_per_day: int = Field(default=60, gt=0, le=10000, strict=True)
+    global_requests_per_day: int = Field(default=200, gt=0, le=10000, strict=True)
+    user_concurrency: int = Field(default=2, gt=0, le=100, strict=True)
+    business_concurrency: int = Field(default=3, gt=0, le=100, strict=True)
+    global_concurrency: int = Field(default=6, gt=0, le=100, strict=True)
+    spend_ceiling_microusd: int = Field(default=5_000_000, ge=0, le=10**15, strict=True)
+    review_after_seconds: int = Field(default=300, ge=120, le=86400, strict=True)
+
+
+class GeminiCostBound(BaseModel):
+    model_config = SettingsConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    model: str = Field(min_length=1, max_length=120)
+    max_billable_input_tokens: int = Field(gt=0, le=10**8, strict=True)
+    max_billable_output_tokens: int = Field(gt=0, le=10**8, strict=True)
+    input_microusd_per_million_tokens: int = Field(gt=0, le=10**12, strict=True)
+    output_microusd_per_million_tokens: int = Field(gt=0, le=10**12, strict=True)
+    fixed_microusd_per_call: int = Field(ge=0, le=10**12, strict=True)
+
+
 class Settings(BaseSettings):
     app_name: str = "MarketPilot AI"
     app_env: str = "development"
@@ -46,10 +70,12 @@ class Settings(BaseSettings):
     auth_registration_limit: AuthRateLimit = AuthRateLimit(per_ip=10, per_account=3)
     auth_verification_limit: AuthRateLimit = AuthRateLimit(per_ip=20, per_account=5)
     auth_recovery_limit: AuthRateLimit = AuthRateLimit(per_ip=20, per_account=5)
+    generation_limits: GenerationLimits = GenerationLimits()
     openai_api_key: str = ""
     gemini_api_key: SecretStr = SecretStr("")
     gemini_model: str = Field(default="gemini-3.5-flash-lite", min_length=1)
     gemini_timeout_seconds: float = Field(default=90, gt=0, le=120)
+    gemini_cost_bound: GeminiCostBound | None = None
 
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",

@@ -4,10 +4,11 @@ from app.models.auth_session import AuthSession
 from app.models.business import Business
 from app.models.campaign import Campaign
 from app.models.generated_content import GeneratedContent
+from app.models.generation_quota import GenerationQuotaState, GenerationReservation
 from app.models.membership import Membership
 from app.models.user import User
 
 __all__ = [
     "AccountActionToken", "AuthRateLimitBucket", "AuthSession", "Business", "Campaign", "GeneratedContent",
-    "Membership", "User",
+    "GenerationQuotaState", "GenerationReservation", "Membership", "User",
 ]

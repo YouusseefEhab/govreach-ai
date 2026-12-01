@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.models.campaign import Campaign
 from app.models.generated_content import GeneratedContent
+from app.models.generation_quota import GenerationQuotaState, GenerationReservation
 from app.providers.text import GenerationError
 
 
@@ -242,6 +243,10 @@ def test_failed_generation_leaves_no_partial_bilingual_rows(
     assert len(provider.calls) == 2
     assert client.get(history_url).json() == history
     assert persisted_contents(test_engine).keys() == {row["id"] for row in history}
+    with Session(test_engine) as db:
+        reservations = db.scalars(select(GenerationReservation)).all()
+        assert len(reservations) == db.scalar(select(GenerationQuotaState.spent_microusd)) == 2
+        assert sum(row.released_at is None for row in reservations) == (failure == "provider-timeout")
 
 
 @pytest.mark.parametrize("location", ["brief", "audience"])

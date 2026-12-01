@@ -1,4 +1,4 @@
-"""Three-case evaluation capture. --live uses Gemini; database changes roll back."""
+"""Three-case fake-provider evaluation capture. Database changes roll back."""
 
 import argparse
 from datetime import datetime, timezone
@@ -34,6 +34,8 @@ def validate_capture(body, case):
 
 
 def evaluate(live=False):
+    if live:
+        raise RuntimeError("Rollback-only diagnostics require a fake provider")
     if engine.dialect.name != "postgresql":
         raise RuntimeError("Configure PostgreSQL before running this diagnostic")
     cases = json.loads((EVALUATION_DIR / "cases.json").read_text(encoding="utf-8"))
@@ -41,7 +43,7 @@ def evaluate(live=False):
     output_path = EVALUATION_DIR / "runs" / f"{run_id}.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     report = {
-        "run_id": run_id, "mode": "live" if live else "fake",
+        "run_id": run_id, "mode": "fake",
         "configured_model": settings.gemini_model,
         "quality_review": "pending; technical checks are not quality scores",
         "cases": [], "database_cleanup": "pending",
@@ -64,8 +66,7 @@ def evaluate(live=False):
                 yield db
 
         app.dependency_overrides[get_db] = diagnostic_db
-        if not live:
-            app.dependency_overrides[get_text_provider] = lambda: FakeProvider()
+        app.dependency_overrides[get_text_provider] = lambda: FakeProvider()
         try:
             with owner_client(session_factory) as client:
                 for case in cases:
@@ -111,8 +112,10 @@ if __name__ == "__main__":
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", action="store_true", help="Make three sequential provider requests, with no retries")
+    parser.add_argument("--live", action="store_true", help="Retired. Live Gemini generation is disabled")
     args = parser.parse_args()
+    if args.live:
+        parser.error("Live Gemini generation is disabled.")
     try:
         evaluate(live=args.live)
     except Exception as exc:

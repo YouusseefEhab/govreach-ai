@@ -72,7 +72,7 @@ jobs:
                   raise RuntimeError("Expected the CI-only PostgreSQL database")
               connection.exec_driver_sql("CREATE DATABASE marketpilot_integration_test")
           PY
-          python -m pytest -q --postgres-integration tests/test_tenant_authorization.py tests/test_marketing_integration.py tests/test_account_lifecycle.py
+          python -m pytest -q --postgres-integration tests/test_tenant_authorization.py tests/test_marketing_integration.py tests/test_account_lifecycle.py tests/test_generation_quota.py
 
   frontend:
     name: Frontend lint and production build

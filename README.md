@@ -69,8 +69,8 @@ Copy-Item .env.example .env
 docker compose up -d postgres redis
 ```
 
-Copy the example only on a fresh checkout; preserve an existing `.env`. Add your
-own `GEMINI_API_KEY` and replace the example JWT secret. Compose credentials are
+Copy the example only on a fresh checkout and preserve an existing `.env`.
+Live Gemini is disabled. Use the fake-provider test and diagnostic workflows. Compose credentials are
 development examples, not deployment secrets.
 
 Start the backend:
@@ -144,10 +144,21 @@ the tone:
 ```
 
 Marketing campaigns accept `{}` to use the stored target audience. An explicit
-`audience` overrides it for that draft. Remove pasted credentials such as API
-keys, authorization tokens, and private keys from campaign text before generating.
-The API rejects obvious credential patterns with HTTP 422 before sending the
-input to the provider or saving a generation. Pattern matching can miss secrets.
+`audience` overrides it for that draft. Both generation paths reject obvious
+credentials in provider-bound input with HTTP 422 before reserving, sending
+input, or saving drafts. Screening handles copied whitespace and common header
+formats and rejects structures that exceed its depth, node, or byte limits.
+The same screening protects generated output before persistence.
+Pattern matching can miss secrets and personal information. Keep
+sensitive data out of all generation inputs. Existing snapshots are preserved.
+If historical data contains a credential, revoke or rotate it, restrict
+snapshot access and exports, and arrange scoped cleanup under the retention policy.
+
+Marketing sends campaign text, offer, audience, channels, brief, language, and
+tone. Legacy sends title, objective, domain, audience, tone, languages, and
+selected source material. The adapter adds system instructions and an output
+schema. History keeps the workflow's existing input snapshot and provenance.
+Provider failure logs contain exception types and numeric status codes.
 
 Store approved prices, percentage promotions, and explicit guarantee terms in the
 offer summary. The API rejects drafts with certain unsupported amounts,
@@ -163,11 +174,77 @@ snapshot. Keep internal budgets out of the brief and other generation inputs.
 Provider failures return controlled errors. A lost client connection does not
 prove server cancellation; inspect saved history before submitting again.
 
+### Generation limits and cost reservations
+
+`GENERATION_LIMITS` accepts a JSON object. Fields omitted from the object use
+these private-development defaults.
+
+| Field | Default |
+| --- | ---: |
+| `user_requests_per_day` | 20 |
+| `business_requests_per_day` | 60 |
+| `global_requests_per_day` | 200 |
+| `user_concurrency` | 2 |
+| `business_concurrency` | 3 |
+| `global_concurrency` | 6 |
+| `spend_ceiling_microusd` | 5000000 |
+| `review_after_seconds` | 300 |
+
+Revision `f42bc913a6e0` adds the shared ledger. All workers must use the same
+PostgreSQL database and quota policy. Admission serializes on one database row,
+checks all limits, and commits the reservation before any provider request.
+Admission locks the user, session, membership, and campaign before the quota
+row, then rechecks session expiry. The provider runs with no application
+database transaction or row locks. Slot release uses a separate transaction.
+Before saving, generation reacquires the authorization locks, checks expiry and
+permissions, and saves the complete draft package in one transaction.
+Daily request quotas reset at midnight UTC. Only daily quota denials include
+`Retry-After`. Concurrency and cumulative spend denials return HTTP 429 with
+no predictable retry time. Missing storage, incompatible worker policies, and
+an unavailable provider cost bound return HTTP 503. A zero spend ceiling
+disables generation.
+
+The live Gemini adapter returns HTTP 503 before reserving a slot or creating an
+SDK client. Existing `GEMINI_COST_BOUND` settings are accepted for compatibility
+and cannot enable live calls. Enabling Gemini requires an independently
+verified maximum charge for the exact model and billing tier. That bound must
+cover the full request including system instructions, user text, structured
+schema and provider overhead, plus all billed output and thinking, fixed fees,
+rounding and surcharges. The application byte limit protects resource usage.
+
+Offline transport tests exercise one candidate, a 3000-token output setting,
+and low thinking for the configured Gemini adapter. The adapter disables
+automatic continuation, tool calls, and retries, and permits one HTTP POST
+through its request hook. These controls are separate from billing verification.
+Fake-provider reservations exercise accounting without a provider charge.
+Reservations accumulate across days and are kept
+after errors, timeout, client disconnect, revocation, or failed persistence.
+A confirmed terminal result releases the concurrency slot. A crash or ambiguous
+provider outcome keeps the slot. `review_after_seconds` marks an outstanding
+reservation for review and never expires it automatically. Manual slot release
+is disabled. Investigate the worker and provider outcome while leaving the
+reservation held. A future recovery workflow must independently verify worker
+fencing or cancellation and terminal provider status while preserving the
+charge and daily count. Keep the shared ledger intact during investigation.
+
+Downgrade of `f42bc913a6e0` requires an online check of an empty ledger. Spend
+history or a reservation, including an unresolved slot, blocks downgrade.
+Preserve the authoritative ledger and fence generation workers before schema
+maintenance.
+
+Stop all generation workers before changing policy or pricing. Verify the new
+limits, keep the cumulative charge, and clear only
+`generation_quota_state.policy_digest` for row `id=1` before the restart. The
+first new admission pins the new policy. Stop older API versions during rollout
+and preserve the ledger across backup and recovery. SQLite supports disposable
+single-host development and tests. Use a single shared PostgreSQL database
+for multiple workers.
+
 ### Authentication and tenant access
 
 **Keep this intermediate build private.** Closed-pilot registration defaults to
 off in every environment. The browser supports login, business selection,
-verification, and recovery. Generation rate limits remain deferred.
+verification, and recovery.
 
 For isolated auth testing, set `AUTH_TRUSTED_ORIGIN` to the exact HTTPS origin
 serving the API client, such as `https://127.0.0.1:8443`, without a trailing
@@ -306,10 +383,8 @@ npm run lint
 npm run build
 ```
 
-Live diagnostics are opt-in. Add `--live` to
-`scripts.check_generation_api` for one provider request or run
-`scripts.evaluate_text_generation --live` for three. Quotas/charges depend on API
-project billing. Diagnostic rows are rolled back; captured IDs are not persistent.
+Diagnostics use a fake provider and roll back test rows. Captured IDs are
+temporary. The authenticated API refuses live Gemini generation.
 
 ### Isolated PostgreSQL integration tests
 

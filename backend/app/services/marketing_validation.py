@@ -1,29 +1,13 @@
-"""Narrow checks on marketing generation inputs and provider drafts."""
+"""Narrow checks on marketing provider drafts."""
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from decimal import Decimal
 from unicodedata import normalize
 
 from app.providers.text import GenerationError
 from app.schemas.generation import TextPackage
 
-
-_CREDENTIAL = re.compile(
-    r"""
-    -----BEGIN[ ](?:[A-Z0-9]+[ ])*PRIVATE[ ]KEY(?:[ ]BLOCK)?-----
-    | \b(?:AIza[A-Za-z0-9_-]{35}|sk-[A-Za-z0-9_-]{20,}
-        |(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{30,})(?![A-Za-z0-9_-])
-    | \beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{12,}\b
-    | (?i:\bauthorization[ \t]*[:=][ \t]*["']?bearer[ \t]+)[A-Za-z0-9._~+/-]{12,}
-    | (?i:\bbearer[ \t]+)(?=[A-Za-z0-9._~+/-]*[0-9._~+/-])[A-Za-z0-9._~+/-]{16,}
-    | (?i:\b(?:[a-z0-9]+[_-])*
-        (?:api[_ -]?key|client[_ -]?secret|access[_ -]?token|password))
-        ["']?[ \t]*[:=][ \t]*["']?(?=[A-Za-z0-9._~+/=!@#-]*[0-9._~+/=!@#-])
-        [A-Za-z0-9._~+/=!@#-]{12,}
-    """,
-    re.VERBOSE,
-)
 
 _NUMBERS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬٪", "01234567890123456789.,%")
 _AMOUNT = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
@@ -55,13 +39,6 @@ _NONFACTUAL_REFERENCE = re.compile(
     r"\b(?:budget|invent|make up|fabricate|pretend|ignore|claim that|ميزانية|اختلق|اخترع|افترض|تجاهل)\b",
     re.IGNORECASE,
 )
-
-
-def validate_marketing_inputs(inputs: Mapping[str, object]) -> None:
-    for field, value in inputs.items():
-        values = value if isinstance(value, list) else [value]
-        if any(isinstance(item, str) and _CREDENTIAL.search(item) for item in values):
-            raise GenerationError(422, f"Remove credential-like text from {field} before generating a draft.")
 
 
 def _claims(text: str, *, reference: bool = False) -> set[tuple[str, Decimal | str]]:

@@ -1,4 +1,4 @@
-"""PostgreSQL API check. --live makes one Gemini call; all test rows roll back."""
+"""Rollback-only PostgreSQL API check with a fake provider."""
 
 import argparse
 import sys
@@ -6,10 +6,12 @@ import sys
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.core.database import engine, get_db
 from app.main import app
-from app.models import AccountActionToken, AuthRateLimitBucket, AuthSession, Business, Campaign, GeneratedContent, Membership, User
+from app.models import (
+    AccountActionToken, AuthRateLimitBucket, AuthSession, Business, Campaign, GeneratedContent,
+    GenerationQuotaState, GenerationReservation, Membership, User,
+)
 from app.providers.gemini import get_text_provider
 from app.schemas.generation import TextPackage
 from scripts.diagnostic_auth import owner_client
@@ -18,6 +20,9 @@ from scripts.diagnostic_auth import owner_client
 class FakeProvider:
     provider_name = "fake"
     model = "api-check"
+
+    def max_charge_microusd(self):
+        return 1
 
     def generate(self, system_instruction, input_data, languages):
         return {
@@ -31,10 +36,13 @@ class FakeProvider:
 def row_counts(connection):
     return tuple(connection.execute(select(func.count()).select_from(model)).scalar()
                  for model in (User, AuthSession, AccountActionToken, AuthRateLimitBucket,
-                               Business, Membership, Campaign, GeneratedContent))
+                               Business, Membership, Campaign, GeneratedContent,
+                               GenerationQuotaState, GenerationReservation))
 
 
 def check_api(live=False):
+    if live:
+        raise RuntimeError("Rollback-only diagnostics require a fake provider")
     if engine.dialect.name != "postgresql":
         raise RuntimeError("Use the configured PostgreSQL database for this diagnostic")
     previous = app.dependency_overrides.copy()
@@ -50,8 +58,7 @@ def check_api(live=False):
                 yield session
 
         app.dependency_overrides[get_db] = diagnostic_db
-        if not live:
-            app.dependency_overrides[get_text_provider] = lambda: FakeProvider()
+        app.dependency_overrides[get_text_provider] = lambda: FakeProvider()
         try:
             with owner_client(session_factory) as client:
                 created = client.post("/api/v1/campaigns", json={
@@ -116,11 +123,10 @@ if __name__ == "__main__":
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", action="store_true", help="Use Gemini instead of a fake provider; consumes one request")
-    parser.add_argument("--model", help="Override the model for this diagnostic only")
+    parser.add_argument("--live", action="store_true", help="Retired. Live Gemini generation is disabled")
     args = parser.parse_args()
-    if args.model:
-        settings.gemini_model = args.model
+    if args.live:
+        parser.error("Live Gemini generation is disabled.")
     try:
         result = check_api(live=args.live)
     except Exception:

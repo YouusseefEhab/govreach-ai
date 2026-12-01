@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.main import app
-from app.models import AuthSession, Business, Campaign, GeneratedContent, Membership, User
+from app.models import AuthSession, Business, Campaign, GeneratedContent, GenerationQuotaState, GenerationReservation, Membership, User
 from app.services import auth
 from scripts.diagnostic_auth import DIAGNOSTIC_ORIGIN, seed_user, sign_in
 
@@ -338,6 +338,9 @@ def test_access_changes_during_provider_execution_prevent_persistence(
     assert len(provider.calls) == 1
     with Session(security_engine) as db:
         assert db.scalar(select(func.count()).select_from(GeneratedContent)) == 0
+        reservation = db.scalars(select(GenerationReservation)).one()
+        assert reservation.released_at is not None
+        assert db.scalar(select(GenerationQuotaState.spent_microusd)) == reservation.charge_microusd == 1
 
 
 @pytest.fixture

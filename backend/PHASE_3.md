@@ -1,5 +1,8 @@
 # Phase 3 — AI text generation
 
+> Historical phase record. Phase 2A.7.1.1 disables live Gemini, including the
+> old live commands recorded below. Use the fake-provider checks in the README.
+
 ## Progress
 
 - Phase 2: user confirmed the PostgreSQL-backed Swagger CRUD walkthrough succeeded.

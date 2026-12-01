@@ -21,6 +21,7 @@ os.environ["OPENAI_API_KEY"] = ""
 from app.core.config import settings
 from app.core.database import Base, get_db
 from app.main import app
+from app.models import GenerationQuotaState
 from app.providers.gemini import get_text_provider
 from app.schemas.generation import TextPackage
 from scripts.diagnostic_auth import owner_client
@@ -75,6 +76,9 @@ class FakeTextProvider:
         self.calls = []
         self.error = None
         self.result = None
+
+    def max_charge_microusd(self):
+        return 1
 
     def generate(self, instructions, input_data, languages):
         inputs = json.loads(input_data)
@@ -138,6 +142,8 @@ def test_engine():
         connection.execute("PRAGMA foreign_keys=ON")
 
     Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.execute(GenerationQuotaState.__table__.insert().values(id=1, spent_microusd=0))
     try:
         yield engine
     finally:
