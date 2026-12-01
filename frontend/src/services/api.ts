@@ -63,7 +63,8 @@ function json(method: string, data: unknown, headers?: HeadersInit): RequestInit
 
 export const publicApi = {
   health: (signal?: AbortSignal) => request<{ status: string }>('/health', { signal }),
-  me: (signal?: AbortSignal) => request<Session>(auth + '/me', { signal }),
+  me: (signal?: AbortSignal, renewIdle = true) =>
+    request<Session>(auth + (renewIdle ? '/me' : '/me?renew_idle=false'), { signal }),
   login: (email: string, password: string) =>
     request<Session>(auth + '/login', json('POST', { email, password }, { 'X-MarketPilot-Login': '1' })),
   capabilities: (signal?: AbortSignal) =>

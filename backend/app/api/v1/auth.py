@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
@@ -16,7 +17,7 @@ from app.api.dependencies.auth import (
 )
 from app.core.config import AuthRateLimit, settings
 from app.schemas.auth import AccountActionConfirmation, AccountEmailRequest, AccountRequestAccepted, AuthCapabilities, LoginRequest, SessionRead, UserRead
-from app.services import accounts, rate_limit
+from app.services import accounts, auth, rate_limit
 from app.services.account_mail import AccountMailer, AccountPurpose, MailUnavailable, get_account_mailer
 from app.services.auth import AuthContext, InvalidCredentials, InvalidSession, refresh_session, revoke_session, start_session
 
@@ -68,6 +69,13 @@ def _require_pilot_registration() -> None:
         raise HTTPException(403, "Registration is closed.")
 
 
+def _session_response(session: AuthContext, idle_until: datetime, absolute_until: datetime) -> SessionRead:
+    return SessionRead(
+        user=UserRead.model_validate(session.user), csrf_token=session.csrf_token,
+        idle_expires_at=idle_until, absolute_expires_at=absolute_until, server_time=auth.utc_now(),
+    )
+
+
 @router.get("/capabilities", response_model=AuthCapabilities)
 def capabilities(request: Request):
     return AuthCapabilities(registration_enabled=(
@@ -91,19 +99,19 @@ def login(data: LoginRequest, db: DatabaseSession, response: Response, request: 
     except InvalidCredentials:
         raise HTTPException(401, "Invalid email or password.") from None
     response.set_cookie(SESSION_COOKIE_NAME, token, max_age=settings.auth_absolute_timeout_seconds, **_cookie_flags)
-    return SessionRead(user=UserRead.model_validate(session.user), csrf_token=session.csrf_token)
+    return _session_response(session, session.idle_expires_at, session.absolute_expires_at)
 
 
 @router.get(
     "/me", response_model=SessionRead,
-    description="Return the signed-in user and session-bound CSRF token over HTTPS, and renew the idle deadline.",
+    description="Return the signed-in user, session-bound CSRF token, and UTC deadlines over HTTPS. "
+                "Set renew_idle=false to check without extending the idle deadline.",
     responses={401: {"description": "Authentication required"}, 403: {"description": "HTTPS required"},
                503: {"description": "Authentication unavailable"}},
 )
-def me(session: CurrentSession, db: DatabaseSession):
-    payload = SessionRead(user=UserRead.model_validate(session.user), csrf_token=session.csrf_token)
-    refresh_session(db, session)
-    return payload
+def me(session: CurrentSession, db: DatabaseSession, renew_idle: bool = True):
+    idle_until, absolute_until = refresh_session(db, session, renew_idle=renew_idle)
+    return _session_response(session, idle_until, absolute_until)
 
 
 @router.post(

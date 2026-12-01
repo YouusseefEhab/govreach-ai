@@ -471,6 +471,154 @@ test('an expired session clears campaign views and asks for a fresh login', asyn
   await expect(page.getByText('Session invalidation campaign')).toHaveCount(0)
 })
 
+async function openExpiringCampaign(page, mode, title) {
+  await signIn(page, 'expiry-owner')
+  await selectBusiness(page)
+  await createCampaign(page, title)
+  const result = await page.request.post('/__e2e/session-deadline', {
+    headers: { 'X-MarketPilot-E2E': token }, data: { mode },
+  })
+  expect(result.status()).toBe(200)
+  const { expires_at: deadline } = await result.json()
+  await page.reload()
+  await expect(page.getByRole('heading', { name: title })).toBeVisible()
+  return Date.parse(deadline)
+}
+
+for (const mode of ['idle', 'absolute']) {
+  test(`the open workspace clears at its declared ${mode} deadline without an API request`, async ({ page }) => {
+    const title = `Private ${mode} deadline campaign`
+    const deadline = await openExpiringCampaign(page, mode, title)
+    expect(Date.now()).toBeLessThan(deadline)
+    const requests = []
+    page.on('request', (request) => {
+      const { pathname } = new URL(request.url())
+      if (pathname.startsWith('/api/v1/') && pathname !== '/api/v1/auth/capabilities') requests.push(pathname)
+    })
+    await expect(page).toHaveURL(/\/login$/, { timeout: 8000 })
+    await expect(page.getByText('Your session ended. Sign in to continue.')).toBeVisible()
+    await expect(page.getByRole('heading', { name: title })).toHaveCount(0)
+    await expect(page.getByLabel('Business', { exact: true })).toHaveCount(0)
+    expect(requests).toEqual([])
+    await expect.poll(() => Date.now()).toBeGreaterThan(deadline + 50)
+    expect((await page.request.get('/api/v1/auth/me?renew_idle=false')).status()).toBe(401)
+  })
+}
+
+async function setTabVisibility(page, hidden) {
+  await page.evaluate((isHidden) => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: isHidden })
+    document.dispatchEvent(new Event('visibilitychange'))
+  }, hidden)
+}
+
+test('a frozen tab hides private data during its expired-session check', async ({ page, context }) => {
+  const title = 'Private content before tab suspension'
+  const deadline = await openExpiringCampaign(page, 'idle', title)
+  const cd = await context.newCDPSession(page)
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  await page.route((url) => url.pathname === '/api/v1/auth/me', async (route) => {
+    const response = await route.fetch({ maxRedirects: 0 })
+    started.resolve({ status: response.status(), renew: new URL(route.request().url()).searchParams.get('renew_idle') })
+    await release.promise
+    await route.fulfill({ response }).catch(() => {})
+  })
+
+  try {
+    await setTabVisibility(page, true)
+    await expect(page.getByRole('heading', { name: title })).toHaveCount(0)
+    await cd.send('Page.setWebLifecycleState', { state: 'frozen' })
+    await expect.poll(() => Date.now(), { timeout: 8000 }).toBeGreaterThan(deadline + 50)
+    await cd.send('Page.setWebLifecycleState', { state: 'active' })
+    await setTabVisibility(page, false)
+    expect(await started.promise).toEqual({ status: 401, renew: 'false' })
+    await expect(page.getByRole('heading', { name: title })).toHaveCount(0)
+    await expect(page.getByLabel('Business', { exact: true })).toHaveCount(0)
+    await expect(page).toHaveURL(/\/campaigns\/\d+$/)
+    release.resolve()
+    await expect(page).toHaveURL(/\/login$/)
+  } finally {
+    release.resolve()
+    await cd.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {})
+  }
+})
+
+test('browser Back restores a shielded document from BFCache after expiry', async ({ page }) => {
+  const title = 'Cached browser Back campaign'
+  const deadline = await openExpiringCampaign(page, 'absolute', title)
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  await page.evaluate((privateTitle) => {
+    function containsPrivateTitle() {
+      return Array.from(document.querySelectorAll('h1')).some((heading) => heading.textContent === privateTitle)
+    }
+    window.addEventListener('pagehide', () => { window.privateAtHide = containsPrivateTitle() })
+    window.addEventListener('pageshow', (event) => {
+      window.restoreEvidence = { fromCache: event.persisted, privateAtHide: window.privateAtHide, privateAtShow: containsPrivateTitle() }
+    })
+  }, title)
+
+  try {
+    await page.goto('/health')
+    await expect.poll(() => Date.now(), { timeout: 8000 }).toBeGreaterThan(deadline + 50)
+    await page.route((url) => url.pathname === '/api/v1/auth/me', async (route) => {
+      const response = await route.fetch({ maxRedirects: 0 })
+      started.resolve(response.status())
+      await release.promise
+      await route.fulfill({ response }).catch(() => {})
+    })
+    await page.goBack({ waitUntil: 'commit' })
+    expect(await started.promise).toBe(401)
+    expect(await page.evaluate(() => window.restoreEvidence)).toEqual({
+      fromCache: true, privateAtHide: false, privateAtShow: false,
+    })
+    await expect(page.getByRole('heading', { name: title })).toHaveCount(0)
+    release.resolve()
+    await expect(page).toHaveURL(/\/login$/)
+  } finally {
+    release.resolve()
+  }
+})
+
+test('focus does not renew idle expiry and overlapping resume events share one passive check', async ({ page }) => {
+  await signIn(page, 'expiry-owner')
+  await selectBusiness(page)
+  const title = 'Valid session on resume'
+  await createCampaign(page, title)
+  const initial = await (await page.request.get('/api/v1/auth/me?renew_idle=false')).json()
+  const checks = []
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  await page.route((url) => url.pathname === '/api/v1/auth/me', async (route) => {
+    checks.push(new URL(route.request().url()).search)
+    const response = await route.fetch({ maxRedirects: 0 })
+    started.resolve(await response.json())
+    await release.promise
+    await route.fulfill({ response }).catch(() => {})
+  })
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(page.getByRole('heading', { name: title })).toBeVisible()
+    await setTabVisibility(page, true)
+    await setTabVisibility(page, false)
+    const resumed = await started.promise
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'))
+      window.dispatchEvent(new PageTransitionEvent('pageshow'))
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await expect(page.getByRole('heading', { name: title })).toHaveCount(0)
+    expect(checks).toEqual(['?renew_idle=false'])
+    expect(resumed.idle_expires_at).toBe(initial.idle_expires_at)
+    expect(resumed.absolute_expires_at).toBe(initial.absolute_expires_at)
+    release.resolve()
+    await expect(page.getByRole('heading', { name: title })).toBeVisible()
+  } finally {
+    release.resolve()
+  }
+})
+
 test('a stale CSRF proof triggers session restore without replaying the mutation', async ({ page }) => {
   await signIn(page)
   const replacement = await page.request.post('/api/v1/auth/login', {
@@ -560,7 +708,10 @@ test('cross-tab logout hides cached campaigns before a held session response ret
   })
 
   try {
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    })
     expect(await meStarted.promise).toBe(200)
     await signOut(second)
     expect((await second.request.get('/api/v1/auth/me')).status()).toBe(401)

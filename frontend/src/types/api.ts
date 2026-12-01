@@ -116,6 +116,9 @@ export interface ContentUpdate {
 export interface Session {
   user: { id: string; email: string; email_verified_at: string | null }
   csrf_token: string
+  idle_expires_at: string
+  absolute_expires_at: string
+  server_time: string
 }
 
 export type MembershipRole = 'owner' | 'editor' | 'viewer'

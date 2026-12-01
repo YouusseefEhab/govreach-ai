@@ -145,7 +145,8 @@ def test_login_cookie_digest_me_and_logout(auth_client, auth_engine, user_id):
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     body = response.json()
-    assert set(body) == {"user", "csrf_token"}
+    assert set(body) == {"user", "csrf_token", "idle_expires_at", "absolute_expires_at", "server_time"}
+    assert all(body[field].endswith("Z") for field in ("idle_expires_at", "absolute_expires_at", "server_time"))
     assert set(body["user"]) == {"id", "email", "email_verified_at"}
     assert body["user"]["id"] == str(user_id) and body["user"]["email"] == EMAIL
     assert body["user"]["email_verified_at"] is not None
@@ -161,6 +162,8 @@ def test_login_cookie_digest_me_and_logout(auth_client, auth_engine, user_id):
         assert row.token_digest == sha256(cookie.encode("ascii")).digest()
         assert len(row.csrf_seed) == 32 and row.csrf_seed.hex() != body["csrf_token"]
         assert row.revoked_at is None
+        assert datetime.fromisoformat(body["idle_expires_at"]) == auth.as_utc(row.idle_expires_at)
+        assert datetime.fromisoformat(body["absolute_expires_at"]) == auth.as_utc(row.absolute_expires_at)
 
     me = auth_client.get(f"{AUTH}/me")
     assert me.status_code == 200 and me.json() == body and me.headers["cache-control"] == "no-store"
@@ -275,12 +278,34 @@ def test_idle_expiry_is_enforced_at_deadline(auth_client, auth_engine, user_id, 
 
 
 def test_activity_renews_idle_but_cannot_extend_absolute_expiry(auth_client, user_id, clock):
-    assert sign_in(auth_client).status_code == 200
+    login = sign_in(auth_client)
+    assert login.status_code == 200
+    absolute = datetime.fromisoformat(login.json()["absolute_expires_at"])
     for advance in (50, 50, 49):
         clock.return_value += timedelta(seconds=advance)
-        assert auth_client.get(f"{AUTH}/me").status_code == 200
+        renewed = auth_client.get(f"{AUTH}/me")
+        assert renewed.status_code == 200
+        body = renewed.json()
+        assert datetime.fromisoformat(body["idle_expires_at"]) == min(absolute, clock.return_value + timedelta(seconds=60))
+        assert datetime.fromisoformat(body["absolute_expires_at"]) == absolute
     clock.return_value += timedelta(seconds=1)
     assert auth_client.get(f"{AUTH}/me").status_code == 401
+
+
+def test_passive_session_check_returns_utc_time_without_renewing_idle(auth_client, auth_engine, user_id, clock):
+    started = clock.return_value
+    login = sign_in(auth_client).json()
+    clock.return_value += timedelta(seconds=30)
+    checked = auth_client.get(f"{AUTH}/me", params={"renew_idle": "false"})
+    assert checked.status_code == 200 and checked.headers["cache-control"] == "no-store"
+    assert checked.json() == {**login, "server_time": "2030-03-01T00:00:30Z"}
+    with Session(auth_engine) as db:
+        assert auth.as_utc(db.scalar(select(AuthSession.idle_expires_at))) == started + timedelta(seconds=60)
+    renewal = auth_client.get(f"{AUTH}/me").json()
+    assert datetime.fromisoformat(renewal["idle_expires_at"]) == started + timedelta(seconds=90)
+    assert renewal["absolute_expires_at"] == login["absolute_expires_at"]
+    clock.return_value = started + timedelta(seconds=90)
+    assert auth_client.get(f"{AUTH}/me", params={"renew_idle": "false"}).status_code == 401
 
 
 def test_disabling_a_user_invalidates_an_existing_session(auth_client, auth_engine, user_id):
@@ -332,9 +357,13 @@ def test_auth_openapi_is_scoped_to_the_new_routes(auth_client):
         "type": "apiKey", "in": "cookie", "name": SESSION_COOKIE_NAME,
     }
     assert paths[f"{AUTH}/me"]["get"]["security"] == [{"MarketPilotSession": []}]
+    assert paths[f"{AUTH}/me"]["get"]["parameters"][0]["name"] == "renew_idle"
     assert paths[f"{AUTH}/logout"]["post"]["security"] == [{"MarketPilotSession": []}]
     assert paths["/api/v1/campaigns"]["get"]["security"] == [{"MarketPilotSession": []}]
     assert "password_hash" not in schema["components"]["schemas"]["UserRead"]["properties"]
+    fields = schema["components"]["schemas"]["SessionRead"]["properties"]
+    for field in ("idle_expires_at", "absolute_expires_at", "server_time"):
+        assert fields[field]["format"] == "date-time"
 
 
 @pytest.mark.parametrize("invalid", ["http://localhost:5173", "null", "*", ORIGIN + "/", ORIGIN + "?query"])

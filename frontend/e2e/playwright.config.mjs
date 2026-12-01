@@ -14,5 +14,8 @@ export default defineConfig({
   workers: 1,
   reporter: 'list',
   // The isolated HTTPS listener uses a fresh self-signed certificate each run.
-  use: { baseURL, channel, ignoreHTTPSErrors: true, serviceWorkers: 'block' },
+  use: {
+    baseURL, channel, ignoreHTTPSErrors: true, serviceWorkers: 'block',
+    launchOptions: { ignoreDefaultArgs: ['--disable-back-forward-cache'] },
+  },
 })

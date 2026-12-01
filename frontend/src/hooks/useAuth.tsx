@@ -4,12 +4,13 @@ import {
 import { flushSync } from 'react-dom'
 import { ApiError, logoutSession, publicApi, sessionApi } from '../services/api'
 import type { Session } from '../types/api'
+import { createSessionReads, readClock, scheduleDeadline, sessionDeadline, timeRemaining } from '../utils/sessionTiming'
 
 type State =
-  | { status: 'loading' }
+  | { status: 'loading'; hadSession?: boolean }
   | { status: 'anonymous'; expired: boolean }
   | { status: 'error'; error: unknown }
-  | { status: 'signedIn'; session: Session; epoch: number }
+  | { status: 'signedIn'; session: Session; epoch: number; deadline: NonNullable<ReturnType<typeof sessionDeadline>> }
 
 interface Auth {
   state: State
@@ -21,6 +22,11 @@ interface Auth {
 
 const AuthContext = createContext<Auth | null>(null)
 const businessPreference = 'marketpilot.selectedBusiness'
+
+function hadSession(state: State) {
+  return state.status === 'signedIn' || (state.status === 'loading' && state.hadSession === true) ||
+    (state.status === 'anonymous' && state.expired)
+}
 
 export function rememberBusiness(id?: string) {
   try {
@@ -43,92 +49,135 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<State>({ status: 'loading' })
   const current = useRef(state)
   const epoch = useRef(0)
-  const generation = useRef(0)
-  const activeRead = useRef<AbortController | null>(null)
+  const [reads] = useState(createSessionReads)
   const credentialWrite = useRef(false)
   const deferredRead = useRef(false)
   const channel = useRef<BroadcastChannel | null>(null)
-
-  const isCurrent = useCallback((snapshot: State) => current.current === snapshot, [])
 
   const publish = useCallback((next: State) => {
     current.current = next
     setState(next)
   }, [])
 
-  const cancelRead = useCallback(() => {
-    const read = activeRead.current
-    activeRead.current = null
-    read?.abort()
-  }, [])
-
   const invalidate = useCallback(() => {
-    generation.current++
-    cancelRead()
-    publish({ status: 'loading' })
-  }, [cancelRead, publish])
+    reads.invalidate()
+    publish({ status: 'loading', hadSession: hadSession(current.current) })
+  }, [reads, publish])
 
   const signOut = useCallback((expired: boolean) => {
-    generation.current++
-    cancelRead()
+    reads.invalidate()
     rememberBusiness()
     publish({ status: 'anonymous', expired })
-  }, [cancelRead, publish])
+  }, [reads, publish])
 
-  const accept = useCallback((session: Session, previous: State, rotateScope = false) => {
-    if (!rotateScope && previous.status === 'signedIn' &&
-        previous.session.csrf_token === session.csrf_token && previous.session.user.id === session.user.id) {
-      publish(previous)
+  const expire = useCallback((snapshot: State) => {
+    if (current.current === snapshot) flushSync(() => signOut(true))
+  }, [signOut])
+
+  const isCurrent = useCallback((scope: number) => {
+    const snapshot = current.current
+    if (snapshot.status !== 'signedIn' || snapshot.epoch !== scope) return false
+    if (timeRemaining(snapshot.deadline) > 0) return true
+    queueMicrotask(() => expire(snapshot))
+    return false
+  }, [expire])
+
+  const accept = useCallback((session: Session, started: ReturnType<typeof readClock>) => {
+    const deadline = sessionDeadline(session, started)
+    if (!deadline) {
+      reads.invalidate()
+      rememberBusiness()
+      publish({ status: 'error', error: new ApiError(503) })
       return
     }
-    if (previous.status === 'signedIn' && previous.session.user.id !== session.user.id) rememberBusiness()
-    publish({ status: 'signedIn', session, epoch: ++epoch.current })
-  }, [publish])
+    if (timeRemaining(deadline) === 0) {
+      signOut(true)
+      return
+    }
+    const active = current.current
+    if (active.status === 'signedIn') {
+      if (active.session.csrf_token === session.csrf_token && active.session.user.id === session.user.id) {
+        publish({ ...active, session, deadline })
+        return
+      }
+      rememberBusiness()
+    }
+    publish({ status: 'signedIn', session, deadline, epoch: ++epoch.current })
+  }, [publish, reads, signOut])
 
-  const refresh = useCallback(async (block = false) => {
+  const refresh = useCallback(async (block = false, renewIdle = true) => {
     const previous = current.current
     if (block) invalidate()
+    if (document.hidden) return
     if (credentialWrite.current) {
       deferredRead.current = true
       return
     }
-    if (activeRead.current) return
-    const read = new AbortController()
-    const started = generation.current
-    activeRead.current = read
-    const isLive = () => activeRead.current === read && generation.current === started
+    const read = reads.start()
+    if (!read) return
+    const started = readClock()
     try {
-      const session = await publicApi.me(read.signal)
-      if (isLive()) accept(session, previous, block)
+      const session = await publicApi.me(read.signal, renewIdle)
+      if (read.current() && !document.hidden) {
+        if (!block && previous.status === 'signedIn' && timeRemaining(previous.deadline) === 0) expire(previous)
+        else accept(session, started)
+      }
     } catch (error) {
-      if (!isLive()) return
+      if (!read.current()) return
       if (error instanceof ApiError && error.status === 401) {
-        signOut(previous.status === 'signedIn' || (previous.status === 'anonymous' && previous.expired))
+        signOut(hadSession(previous))
       } else {
         publish({ status: 'error', error })
       }
     } finally {
-      if (activeRead.current === read) activeRead.current = null
+      read.finish()
     }
-  }, [accept, invalidate, publish, signOut])
+  }, [accept, expire, invalidate, publish, reads, signOut])
+
+  useEffect(() => {
+    if (state.status === 'signedIn') return scheduleDeadline(state.deadline, () => expire(state))
+  }, [expire, state])
 
   useEffect(() => {
     let mounted = true
+    let needsCheck = document.hidden
+    let restoringPage = false
     queueMicrotask(() => {
-      if (mounted) void refresh()
+      if (mounted && !document.hidden) void refresh(false, false)
     })
-    const onFocus = () => {
-      if (current.current.status === 'signedIn') void refresh()
-    }
-    const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) void refresh(true)
-    }
-    const onPageHide = (event: PageTransitionEvent) => {
-      if (event.persisted && current.current.status === 'signedIn') {
+
+    const shield = () => {
+      if (current.current.status !== 'anonymous' || credentialWrite.current) {
+        needsCheck = true
         flushSync(invalidate)
       }
     }
-    window.addEventListener('focus', onFocus)
+    const resume = () => {
+      if (document.hidden || restoringPage) return
+      const snapshot = current.current
+      if (snapshot.status === 'signedIn' && timeRemaining(snapshot.deadline) === 0) shield()
+      if (needsCheck) {
+        needsCheck = false
+        void refresh(false, false)
+      }
+    }
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted && !restoringPage) shield()
+      restoringPage = false
+      resume()
+    }
+    const onPageHide = (event: PageTransitionEvent) => {
+      restoringPage = event.persisted
+      shield()
+    }
+    const onVisibility = () => {
+      if (document.hidden) shield()
+      else resume()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    document.addEventListener('freeze', shield)
+    document.addEventListener('resume', resume)
+    window.addEventListener('focus', resume)
     window.addEventListener('pageshow', onPageShow)
     window.addEventListener('pagehide', onPageHide)
     const notifications = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('marketpilot-session')
@@ -137,24 +186,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (data !== 'changed') return
       rememberBusiness()
       flushSync(invalidate)
-      void refresh()
+      if (document.hidden || restoringPage) needsCheck = true
+      else void refresh(false, false)
     }
     return () => {
       mounted = false
-      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
+      document.removeEventListener('freeze', shield)
+      document.removeEventListener('resume', resume)
+      window.removeEventListener('focus', resume)
       window.removeEventListener('pageshow', onPageShow)
       window.removeEventListener('pagehide', onPageHide)
       notifications?.close()
       channel.current = null
-      cancelRead()
+      reads.cancel()
     }
-  }, [refresh, invalidate, cancelRead])
+  }, [refresh, invalidate, reads])
 
   const api = useMemo(() => state.status === 'signedIn' ? sessionApi({
     csrf: state.session.csrf_token,
-    current: () => isCurrent(state),
+    current: () => isCurrent(state.epoch),
     expired: () => {
-      signOut(true)
+      flushSync(() => signOut(true))
       channel.current?.postMessage('changed')
     },
     csrfRejected: () => { void refresh(true) },
@@ -163,24 +216,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   function beginCredentialWrite() {
     if (credentialWrite.current) throw new ApiError(409)
     credentialWrite.current = true
-    cancelRead()
-    return generation.current
+    reads.cancel()
+    return reads.generation()
   }
 
   function finishCredentialWrite() {
     credentialWrite.current = false
     if (deferredRead.current) {
       deferredRead.current = false
-      void refresh()
+      void refresh(false, false)
     }
   }
 
   async function login(email: string, password: string) {
     const started = beginCredentialWrite()
+    const clock = readClock()
     try {
       const session = await publicApi.login(email, password)
       rememberBusiness()
-      if (generation.current === started) accept(session, current.current)
+      if (reads.generation() === started && !document.hidden) accept(session, clock)
       else deferredRead.current = true
       channel.current?.postMessage('changed')
     } finally {
@@ -190,15 +244,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   async function logout() {
     const snapshot = current.current
-    if (snapshot.status !== 'signedIn') throw new ApiError(401)
+    if (snapshot.status !== 'signedIn' || !isCurrent(snapshot.epoch)) throw new ApiError(401)
     const started = beginCredentialWrite()
     try {
       await logoutSession(snapshot.session.csrf_token)
-      if (generation.current === started) signOut(false)
+      if (reads.generation() === started) signOut(false)
       else deferredRead.current = true
       channel.current?.postMessage('changed')
     } catch (error) {
-      if (generation.current === started && error instanceof ApiError) {
+      if (reads.generation() === started && error instanceof ApiError) {
         if (error.status === 401) {
           signOut(true)
           channel.current?.postMessage('changed')
@@ -211,7 +265,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  return <AuthContext.Provider value={{ state, api, login, logout, refresh }}>{children}</AuthContext.Provider>
+  // A render can precede its timer callback after the browser resumes.
+  const visible: State = state.status === 'signedIn' && (document.hidden || timeRemaining(state.deadline) === 0)
+    ? { status: 'loading', hadSession: true } : state
+  return <AuthContext.Provider value={{
+    state: visible, api: visible.status === 'signedIn' ? api : null, login, logout, refresh,
+  }}>{children}</AuthContext.Provider>
 }
 
 export function useAuth() {

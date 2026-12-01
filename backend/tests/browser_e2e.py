@@ -7,7 +7,7 @@ import shutil
 import socket
 import subprocess
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from secrets import compare_digest, token_hex
 from threading import Thread
@@ -18,7 +18,7 @@ import uvicorn
 from alembic import command
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -30,7 +30,7 @@ from app.core.database import get_db
 from app.core.config import settings
 from app.core.security import hash_password
 from app.main import app
-from app.models import Business, Campaign, Membership, User
+from app.models import AuthSession, Business, Campaign, Membership, User
 from app.providers.gemini import get_text_provider
 from app.providers.text import GenerationError
 from app.services.account_mail import get_account_mailer
@@ -88,6 +88,7 @@ def seed_browser_accounts(engine):
             ("tab-owner", [(shared, "owner"), (alternate, "owner")]),
             ("tab-replacement", [(isolated, "owner")]),
             ("revoked-owner", [(shared, "owner"), (alternate, "owner")]),
+            ("expiry-owner", [(shared, "owner"), (alternate, "owner")]),
             ("verify", []), ("recover", []), ("limits", []),
         ):
             email = f"{name}@browser.example.test"
@@ -149,6 +150,9 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "auth_registration_enabled", False)
     monkeypatch.setattr(settings, "auth_pilot_emails", [])
     monkeypatch.setattr(settings, "auth_smtp", None)
+    # All browser contexts share the same loopback IP in this suite. The login
+    # rate-limit scenario still exercises the production per-account threshold.
+    monkeypatch.setattr(settings, "auth_login_limit", settings.auth_login_limit.model_copy(update={"per_ip": 100}))
     original_generate = provider.generate
 
     def generate(instructions, input_data, languages):
@@ -211,6 +215,19 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
                             ))
                             assert removed.rowcount == 1
                         payload = {"revoked": True}
+                    if path == "/__e2e/session-deadline" and req.method == "POST":
+                        mode = (await req.json()).get("mode")
+                        if mode in {"idle", "absolute"}:
+                            deadline = datetime.now(timezone.utc) + timedelta(seconds=5)
+                            field = "idle_expires_at" if mode == "idle" else "absolute_expires_at"
+                            with Session(engine) as db, db.begin():
+                                require_test_connection(db.connection(), schema)
+                                session = resolve_session(db, req.cookies.get(SESSION_COOKIE_NAME))
+                                assert session.user.email == "expiry-owner@browser.example.test"
+                                changed = db.execute(update(AuthSession).where(AuthSession.id == session.session_id)
+                                                     .values({field: deadline}))
+                                assert changed.rowcount == 1
+                            payload = {"expires_at": deadline.isoformat()}
                 response = JSONResponse(payload if payload is not None else {"detail": "Not found"},
                                         status_code=200 if payload is not None else 404,
                                         headers={"Cache-Control": "no-store"})

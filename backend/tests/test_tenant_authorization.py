@@ -443,7 +443,7 @@ def test_generation_rechecks_session_deadlines_after_campaign_lock_wait(
 
 @pytest.mark.parametrize("operation", [
     "campaign_create", "campaign_update", "campaign_delete", "campaign_cascade", "generation_start",
-    "content_edit", "content_review", "business_create", "business_update", "session_refresh", "logout",
+    "content_edit", "content_review", "business_create", "business_update", "session_refresh", "session_check", "logout",
 ])
 def test_writes_recheck_session_after_lock_wait(lock_test_engine, write_clock, actors, provider, operation):
     owner = actors["owner"]
@@ -468,6 +468,7 @@ def test_writes_recheck_session_after_lock_wait(lock_test_engine, write_clock, a
         "business_create": (session_lock, "POST", BUSINESSES, {"display_name": "Changed"}),
         "business_update": (business_lock, "PATCH", f"{BUSINESSES}/{business_id}", {"display_name": "Changed"}),
         "session_refresh": (session_lock, "GET", "/api/v1/auth/me", None),
+        "session_check": (session_lock, "GET", "/api/v1/auth/me?renew_idle=false", None),
         "logout": (session_lock, "POST", "/api/v1/auth/logout", None),
     }
     lock_query, method, url, body = cases[operation]

@@ -257,18 +257,28 @@ API from the same browser origin. The client uses relative URLs.
 | Method | Endpoint | Contract |
 | --- | --- | --- |
 | POST | `/api/v1/auth/login` | Send JSON `email` and `password` with the trusted `Origin` and `X-MarketPilot-Login: 1`. Returns safe user fields and a CSRF token and sets a host-only `Secure`, `HttpOnly`, `SameSite=Lax` cookie. |
-| GET | `/api/v1/auth/me` | Reads the session cookie and returns the user and CSRF token. A successful request renews the idle deadline up to the absolute deadline. |
+| GET | `/api/v1/auth/me` | Reads the session cookie and returns the session. A successful request renews the idle deadline up to the absolute deadline by default. Use `?renew_idle=false` for a check without renewal. |
 | POST | `/api/v1/auth/logout` | Send the trusted `Origin` and `X-CSRF-Token` with the cookie. Revokes the current session, clears its cookie, and returns `204`. |
 | GET | `/api/v1/auth/capabilities` | Returns one boolean, `registration_enabled`. True requires the configured HTTPS origin, the explicit pilot flag, an allowlist, and mail configuration. |
 
 The server defaults to a 30-minute idle timeout and 12-hour absolute timeout.
 `AUTH_IDLE_TIMEOUT_SECONDS` and `AUTH_ABSOLUTE_TIMEOUT_SECONDS` configure those
-limits. The browser keeps the session credential in the cookie and the CSRF
-token in memory. The UI restores a session using `/auth/me` and refreshes its
-view after a session change or a rejected CSRF token. The user can retry a
-rejected mutation after revalidation. Keep cookies, auth headers, and login
-bodies out of proxy logs and tracing. Routine cleanup of expired and revoked
-session rows is deferred.
+limits. Login and session reads include UTC `idle_expires_at`,
+`absolute_expires_at`, and `server_time` alongside the user and CSRF token.
+The browser derives the remaining time from the earlier deadline and counts
+request latency against it. It keeps the credential in the cookie and the CSRF
+proof in memory.
+
+Startup, tab resume, back-forward restoration and cross-tab revalidation
+use the non-renewing check. The workspace stays hidden while a resumed
+document verifies the session, and no session polling runs in the background.
+The workspace then rebuilds its private cache and local form state.
+A stale CSRF proof triggers revalidation. The user can retry a rejected
+mutation afterward. The server still checks every protected request. An
+unexpected server-side revocation or deadline change is picked up on the
+next request or lifecycle check. Keep cookies, auth headers, and login bodies
+out of proxy logs and tracing. Routine cleanup of expired session rows is
+deferred.
 
 #### Closed-pilot account lifecycle
 

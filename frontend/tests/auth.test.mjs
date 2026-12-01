@@ -6,11 +6,13 @@ let vite
 let api
 let links
 let messages
+let timing
 before(async () => {
   vite = await createServer({ server: { middlewareMode: true, ws: false }, appType: 'custom' })
   api = await vite.ssrLoadModule('/src/services/api.ts')
   links = await vite.ssrLoadModule('/src/utils/accountLink.ts')
   messages = (await vite.ssrLoadModule('/src/i18n/messages.ts')).messages
+  timing = await vite.ssrLoadModule('/src/utils/sessionTiming.ts')
 })
 after(async () => vite?.close())
 
@@ -168,4 +170,92 @@ test('post-login redirects stay within known app routes and security labels have
   for (const key of Object.keys(messages.en).filter((key) => /^(auth|business)\./.test(key))) {
     assert.match(messages.ar[key], /[\u0600-\u06ff]/)
   }
+})
+
+const sessionTimes = {
+  server_time: '2030-06-01T00:00:00.000000Z',
+  idle_expires_at: '2030-06-01T00:00:40+00:00',
+  absolute_expires_at: '2030-06-01T00:01:00Z',
+}
+
+test('the earliest server deadline caps the lease regardless of browser clock offset', () => {
+  const start = { monotonic: 10, wall: Date.UTC(1998, 0, 1) }
+  const idle = timing.sessionDeadline(sessionTimes, start)
+  const absolute = timing.sessionDeadline({ ...sessionTimes, absolute_expires_at: '2030-06-01T00:00:20Z' }, start)
+  const after = (ms) => ({ monotonic: start.monotonic + ms, wall: start.wall + ms })
+  assert.equal(timing.timeRemaining(idle, after(1000)), 38999)
+  assert.equal(timing.timeRemaining(absolute, after(1000)), 18999)
+  assert.equal(timing.timeRemaining(idle, after(40000)), 0)
+  assert.equal(timing.timeRemaining(absolute, after(20000)), 0)
+})
+
+test('invalid, missing, non-UTC and expired server deadlines fail closed', () => {
+  const clock = { monotonic: 1, wall: 1 }
+  for (const field of Object.keys(sessionTimes)) {
+    for (const bad of [undefined, null, '', '2030-06-01T00:00:30', '2030-02-30T00:00:30Z', '2030-06-01T00:00:30+01:00']) {
+      assert.equal(timing.sessionDeadline({ ...sessionTimes, [field]: bad }, clock), null)
+    }
+  }
+  const expired = timing.sessionDeadline({ ...sessionTimes, server_time: '2030-06-01T00:01:00Z' }, clock)
+  assert.equal(timing.timeRemaining(expired, clock), 0)
+})
+
+test('time spent in transit or suspended counts against the server lease', () => {
+  const clock = { monotonic: 100, wall: 5000 }
+  const deadline = timing.sessionDeadline(sessionTimes, clock)
+  assert.equal(timing.timeRemaining(deadline, { monotonic: 1100, wall: 6000 }), 38999)
+  assert.equal(timing.timeRemaining(deadline, { monotonic: 101, wall: 45000 }), 0)
+  assert.equal(timing.timeRemaining(deadline, { monotonic: 101, wall: 4900 }), 0)
+  assert.equal(timing.timeRemaining(deadline, { monotonic: 40100, wall: 5000 }), 0)
+})
+
+test('a cancelled timer cannot expire a replacement session and early callbacks reschedule', () => {
+  const start = { monotonic: 0, wall: 0 }
+  const deadline = timing.sessionDeadline(sessionTimes, start)
+  let clock = start
+  let expired = 0
+  const scheduled = []
+  const cancelled = []
+  const schedule = (callback, delay) => scheduled.push({ callback, delay })
+  const expire = () => expired++
+  const cancelFirst = timing.scheduleDeadline(deadline, expire, () => clock, schedule, (timer) => cancelled.push(timer))
+  cancelFirst()
+  timing.scheduleDeadline(deadline, expire, () => clock, schedule)
+  assert.deepEqual(cancelled, [1])
+  scheduled[0].callback()
+  assert.equal(expired, 0)
+  clock = { monotonic: 39998, wall: 39998 }
+  scheduled[1].callback()
+  assert.equal(scheduled[2].delay, 1)
+  clock = { monotonic: 39999, wall: 39999 }
+  scheduled[2].callback()
+  assert.equal(expired, 1)
+})
+
+test('overlapping checks coalesce and a superseded response cannot replace the current session', async () => {
+  const reads = timing.createSessionReads()
+  const first = reads.start()
+  const delayed = Promise.withResolvers()
+  const stale = delayed.promise.then(() => first.current()).finally(() => first.finish())
+  assert.equal(reads.start(), null)
+  const generation = reads.generation()
+  reads.invalidate()
+  assert.equal(first.signal.aborted, true)
+  assert.notEqual(reads.generation(), generation)
+  const next = reads.start()
+  delayed.resolve()
+  assert.equal(await stale, false)
+  assert.equal(next.current(), true)
+  next.finish()
+  assert.equal(next.current(), false)
+})
+
+test('passive checks use the compatible auth route without requesting idle renewal', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(sessionTimes))
+  const read = new AbortController()
+  await api.publicApi.me(read.signal, false)
+  await api.publicApi.me()
+  assert.equal(fetch.mock.calls[0].arguments[0], '/api/v1/auth/me?renew_idle=false')
+  assert.equal(fetch.mock.calls[0].arguments[1].signal, read.signal)
+  assert.equal(fetch.mock.calls[1].arguments[0], '/api/v1/auth/me')
 })

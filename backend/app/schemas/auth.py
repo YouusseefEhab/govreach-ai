@@ -62,3 +62,6 @@ class UserRead(BaseModel):
 class SessionRead(BaseModel):
     user: UserRead
     csrf_token: str
+    idle_expires_at: datetime
+    absolute_expires_at: datetime
+    server_time: datetime

@@ -7,6 +7,7 @@ import { BusinessProvider, TenantProvider, useBusiness, useTenant } from '../hoo
 import { useLanguage } from '../hooks/useLanguage'
 import { SessionStatus } from '../pages/Account'
 import { safeReturnPath } from '../utils/accountLink'
+import { timeRemaining } from '../utils/sessionTiming'
 
 function PrivateCache({ children }: { children: ReactNode }) {
   const [cache] = useState(() => new QueryClient({ defaultOptions: { queries: { retry: false } } }))
@@ -31,7 +32,7 @@ export function RequireSession() {
   const { state } = useAuth()
   const { pathname } = useLocation()
   if (state.status === 'anonymous') return <Navigate to="/login" replace state={{ from: safeReturnPath(pathname) }} />
-  if (state.status !== 'signedIn') return <SessionStatus />
+  if (state.status !== 'signedIn' || document.hidden || timeRemaining(state.deadline) === 0) return <SessionStatus />
   return <PrivateCache key={state.epoch}><BusinessProvider><Outlet /></BusinessProvider></PrivateCache>
 }
 

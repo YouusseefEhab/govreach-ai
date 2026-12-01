@@ -43,6 +43,7 @@ class InvalidCredentials(Exception):
 class AuthContext:
     session_id: UUID
     user: User
+    idle_expires_at: datetime
     absolute_expires_at: datetime
     csrf_token: str = field(repr=False)
 
@@ -53,13 +54,13 @@ def utc_now() -> datetime:
 
 def as_utc(value: datetime) -> datetime:
     # SQLite returns naive values for DateTime(timezone=True). Session timestamps are written in UTC.
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
 def _context(session: AuthSession, user: User, token: str) -> AuthContext:
     # Both the cookie and the per-session seed are required to derive the CSRF proof.
     csrf_token = hmac.digest(token.encode("ascii"), session.csrf_seed, "sha256").hex()
-    return AuthContext(session.id, user, as_utc(session.absolute_expires_at), csrf_token)
+    return AuthContext(session.id, user, as_utc(session.idle_expires_at), as_utc(session.absolute_expires_at), csrf_token)
 
 
 def start_session(db: Session, email: str, password: str) -> tuple[str, AuthContext]:
@@ -118,10 +119,10 @@ def resolve_session(db: Session, token: str | None) -> AuthContext:
     return _context(session, user, token)
 
 
-def _require_live_session(session: AuthSession) -> None:
+def _require_live_session(session: AuthSession, now: datetime | None = None) -> None:
     if session.revoked_at is not None:
         raise InvalidSession(SessionFailure.REVOKED)
-    if utc_now() >= min(as_utc(session.idle_expires_at), as_utc(session.absolute_expires_at)):
+    if (now or utc_now()) >= min(as_utc(session.idle_expires_at), as_utc(session.absolute_expires_at)):
         raise InvalidSession(SessionFailure.EXPIRED)
 
 
@@ -164,7 +165,7 @@ def recheck_locked_session(db: Session, user_id: UUID, session_id: UUID) -> None
     _require_live_session(session)
 
 
-def _write_live_session(db: Session, session: AuthContext, now: datetime, **values) -> None:
+def _write_live_session(db: Session, session: AuthContext, now: datetime, **values) -> tuple[datetime, datetime]:
     # Recheck the live row in the write itself. A concurrent logout cannot be overwritten.
     statement = (
         update(AuthSession)
@@ -177,22 +178,29 @@ def _write_live_session(db: Session, session: AuthContext, now: datetime, **valu
                                   User.email_verified_at.is_not(None)).exists(),
         )
         .values(**values)
-        .returning(AuthSession.id)
+        .returning(AuthSession.idle_expires_at, AuthSession.absolute_expires_at)
         .execution_options(synchronize_session=False)
     )
-    if db.scalar(statement) is None:
+    updated = db.execute(statement).one_or_none()
+    if updated is None:
         raise InvalidSession(SessionFailure.CHANGED)
     db.commit()
+    return as_utc(updated.idle_expires_at), as_utc(updated.absolute_expires_at)
 
 
-def refresh_session(db: Session, session: AuthContext) -> None:
-    locked_session = lock_live_session(db, session.user.id, session.session_id, exclusive=True)
+def refresh_session(db: Session, session: AuthContext, *, renew_idle: bool = True) -> tuple[datetime, datetime]:
+    locked_session = lock_live_session(db, session.user.id, session.session_id, exclusive=renew_idle)
     now = utc_now()
-    idle_until = min(now + timedelta(seconds=settings.auth_idle_timeout_seconds), as_utc(locked_session.absolute_expires_at))
-    _write_live_session(db, session, now, idle_expires_at=case(
-        (AuthSession.idle_expires_at < idle_until, idle_until),
-        else_=AuthSession.idle_expires_at,
-    ))
+    _require_live_session(locked_session, now)
+    idle_until = as_utc(locked_session.idle_expires_at)
+    absolute_until = as_utc(locked_session.absolute_expires_at)
+    if renew_idle:
+        candidate = min(now + timedelta(seconds=settings.auth_idle_timeout_seconds), absolute_until)
+        return _write_live_session(db, session, now, idle_expires_at=case(
+            (AuthSession.idle_expires_at < candidate, candidate),
+            else_=AuthSession.idle_expires_at,
+        ))
+    return idle_until, absolute_until
 
 
 def revoke_session(db: Session, session: AuthContext) -> None:
