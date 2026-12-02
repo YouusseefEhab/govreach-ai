@@ -1,0 +1,113 @@
+name: marketpilot-private-pilot
+
+x-pilot-app: &pilot-app
+  image: marketpilot-pilot-api:local-template
+  pull_policy: never
+  entrypoint: ["python", "-m", "app.pilot"]
+  build:
+    context: ../../backend
+    dockerfile: ../deploy/pilot/Api.Dockerfile
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  networks: [database]
+  depends_on:
+    db:
+      condition: service_healthy
+
+x-pilot-environment: &pilot-environment
+  APP_ENV: pilot
+  APP_DEBUG: "false"
+  PILOT_CANONICAL_HOST: ${PILOT_CANONICAL_HOST:?Provide the approved pilot DNS name}
+  AUTH_TRUSTED_ORIGIN: https://${PILOT_CANONICAL_HOST:?Provide the approved pilot DNS name}
+  PILOT_TRUSTED_PROXY_IP: 172.30.240.2
+  AUTH_REGISTRATION_ENABLED: "false"
+  GEMINI_API_KEY: ""
+  PILOT_DATABASE_PASSWORD_FILE: /run/secrets/database_password
+
+services:
+  ingress:
+    image: marketpilot-pilot-ingress:local-template
+    pull_policy: never
+    entrypoint: ["sh", "/usr/local/bin/marketpilot-ingress"]
+    build:
+      context: ../../frontend
+      dockerfile: ../deploy/pilot/Ingress.Dockerfile
+      additional_contexts:
+        ingressconfig: .
+    environment:
+      PILOT_CANONICAL_HOST: ${PILOT_CANONICAL_HOST:?Provide the approved pilot DNS name}
+      PILOT_CLIENT_CIDR: ${PILOT_CLIENT_CIDR:?Provide the approved private client CIDR}
+    secrets: [tls_certificate, tls_private_key]
+    networks:
+      clients: {}
+      upstream:
+        ipv4_address: 172.30.240.2
+    depends_on: [api]
+    security_opt: ["no-new-privileges:true"]
+
+  api:
+    <<: *pilot-app
+    environment:
+      <<: *pilot-environment
+      PILOT_PROCESS: api
+    secrets:
+      - source: database_runtime_password
+        target: database_password
+    networks: [upstream, database]
+
+  migrate:
+    <<: *pilot-app
+    profiles: [maintenance]
+    environment:
+      <<: *pilot-environment
+      PILOT_PROCESS: migrate
+    secrets:
+      - source: database_migrator_password
+        target: database_password
+
+  db:
+    image: postgres:16
+    entrypoint: ["sh", "/opt/marketpilot/database.sh", "start"]
+    environment:
+      POSTGRES_USER: marketpilot_bootstrap
+      POSTGRES_DB: marketpilot_pilot
+      POSTGRES_PASSWORD_FILE: /run/secrets/database_bootstrap_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    networks: [database]
+    secrets: [database_bootstrap_password, database_migrator_password, database_runtime_password]
+    volumes:
+      - pilot_database:/var/lib/postgresql/data
+      - ./database.sh:/opt/marketpilot/database.sh:ro
+      - ./database.sh:/docker-entrypoint-initdb.d/10-marketpilot.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "marketpilot_bootstrap", "-d", "marketpilot_pilot"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+
+networks:
+  clients:
+    internal: true
+  upstream:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.240.0/28
+          ip_range: 172.30.240.8/29
+  database:
+    internal: true
+
+volumes:
+  pilot_database:
+
+secrets:
+  tls_certificate:
+    file: ${PILOT_TLS_CERT_FILE:?Provide an external pilot certificate chain}
+  tls_private_key:
+    file: ${PILOT_TLS_KEY_FILE:?Provide an external pilot private key}
+  database_bootstrap_password:
+    file: ${PILOT_DB_BOOTSTRAP_PASSWORD_FILE:?Provide an external bootstrap password file}
+  database_migrator_password:
+    file: ${PILOT_DB_MIGRATOR_PASSWORD_FILE:?Provide an external migration password file}
+  database_runtime_password:
+    file: ${PILOT_DB_RUNTIME_PASSWORD_FILE:?Provide an external runtime password file}

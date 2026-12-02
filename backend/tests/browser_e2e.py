@@ -39,16 +39,23 @@ from postgres_integration import TEST_DATABASE, TEST_URL_ENV, require_test_conne
 
 
 FRONTEND = Path(__file__).resolve().parents[2] / "frontend"
+PILOT_HEADERS = FRONTEND.parent / "deploy" / "pilot" / "security-headers.conf"
 
 
 class FrontendFiles(StaticFiles):
+    # Exercise the ingress script/style policy in Chromium over the existing isolated HTTPS harness.
+    csp = re.search(r'^add_header Content-Security-Policy "([^"]+)" always;$',
+                    PILOT_HEADERS.read_text(encoding="utf-8"), re.MULTILINE).group(1)
+
     async def get_response(self, path, scope):
         try:
-            return await super().get_response(path, scope)
+            response = await super().get_response(path, scope)
         except HTTPException as exc:
             if exc.status_code != 404 or Path(path).suffix:
                 raise
-            return await super().get_response("index.html", scope)
+            response = await super().get_response("index.html", scope)
+        response.headers["Content-Security-Policy"] = self.csp
+        return response
 
 
 @contextmanager

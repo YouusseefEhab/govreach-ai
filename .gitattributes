@@ -4,3 +4,4 @@
 *.jpeg binary
 *.gif binary
 *.ico binary
+deploy/pilot/*.sh text eol=lf

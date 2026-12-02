@@ -82,7 +82,14 @@ def run_migrations_online() -> None:
             context.run_migrations()
 
 
-if context.is_offline_mode():
+if settings.app_env == "pilot":
+    connection = config.attributes.get("connection")
+    if (settings.pilot_process != "migrate" or connection is None or context.is_offline_mode()):
+        raise RuntimeError("Pilot migrations require the verified one-shot migration job")
+    context.configure(connection=connection, target_metadata=target_metadata)
+    with context.begin_transaction():
+        context.run_migrations()
+elif context.is_offline_mode():
     run_migrations_offline()
 else:
     run_migrations_online()

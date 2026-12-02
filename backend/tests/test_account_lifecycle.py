@@ -108,7 +108,7 @@ def confirm(client, path, token, email=EMAIL, password=NEW_PASSWORD):
 
 def test_registration_defaults_closed_in_production_and_does_no_work(client, lifecycle_engine, mailbox, monkeypatch):
     monkeypatch.delenv("AUTH_REGISTRATION_ENABLED", raising=False)
-    assert Settings(_env_file=None, app_env="production").auth_registration_enabled is False
+    assert Settings(_env_file=None).auth_registration_enabled is False
     monkeypatch.setattr(settings, "auth_pilot_emails", [EMAIL])
     response = post(client, "register", {"email": EMAIL})
     assert response.status_code == 403 and response.json() == {"detail": "Registration is closed."}

@@ -3,6 +3,9 @@
 MarketPilot AI is a private prototype. Keep the development stack on loopback.
 A restricted pilot requires a separate deployment review. The Compose file and
 local account provisioning command are intended for workstation development.
+The [private-pilot ingress template](deploy/pilot/README.md) uses separate
+services and has no published ports. Keep registration, SMTP, and live Gemini
+disabled in that profile.
 
 ## Sessions and tenant access
 

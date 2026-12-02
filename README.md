@@ -24,6 +24,9 @@ and review. The frontend restores a session and offers verified business
 selection. The backend authorizes each private request against current
 membership and role.
 
+The [private-pilot ingress template](deploy/pilot/README.md) describes the separate
+same-origin HTTPS stack and the checks required before admitting real users.
+
 ## Legacy GovReach identifiers
 
 - Docker retains `govreach-postgres` and optional `govreach-redis`. Local

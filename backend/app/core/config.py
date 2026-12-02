@@ -1,14 +1,24 @@
 
+from ipaddress import IPv4Address, IPv4Network
+import os
 from pathlib import Path
+import re
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 from app.core.security import normalize_email, validate_mailbox
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+PILOT_DATABASE = "marketpilot_pilot"
+PILOT_ROLES = {"api": "marketpilot_runtime", "migrate": "marketpilot_migrator"}
+PILOT_SCHEMA_REVISION = "f42bc913a6e0"
+_PRIVATE_V4 = tuple(IPv4Network(block) for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 
 
 class AuthRateLimit(BaseModel):
@@ -51,10 +61,14 @@ class GeminiCostBound(BaseModel):
 
 class Settings(BaseSettings):
     app_name: str = "MarketPilot AI"
-    app_env: str = "development"
+    app_env: Literal["development", "pilot"] = "development"
     app_debug: bool = True
 
-    database_url: str
+    database_url: str = Field(default="", repr=False, exclude=True)
+    pilot_canonical_host: str | None = None
+    pilot_trusted_proxy_ip: IPv4Address | None = None
+    pilot_process: Literal["api", "migrate"] | None = None
+    pilot_database_password_file: Path | None = None
     auth_trusted_origin: str | None = None
     auth_idle_timeout_seconds: int = Field(default=1800, gt=0)
     auth_absolute_timeout_seconds: int = Field(default=43200, gt=0)
@@ -117,4 +131,53 @@ class Settings(BaseSettings):
         return self
 
 
-settings = Settings()
+    @model_validator(mode="after")
+    def validate_profile(self):
+        if self.app_env == "development":
+            if not self.database_url:
+                raise ValueError("Development requires DATABASE_URL")
+            return self
+
+        host = self.pilot_canonical_host
+        if (host is None or len(host) > 253 or not re.fullmatch(rf"(?:{_DNS_LABEL}\.)+[a-z][a-z0-9-]*[a-z0-9]", host)
+                or host.startswith("localhost.") or host.endswith(".localhost") or len(host.rsplit(".", 1)[-1]) > 63
+                or self.auth_trusted_origin != f"https://{host}"):
+            raise ValueError("Pilot requires a canonical DNS hostname and its exact HTTPS origin")
+        proxy = self.pilot_trusted_proxy_ip
+        if proxy is None or not any(proxy in network for network in _PRIVATE_V4):
+            raise ValueError("Pilot requires one exact private IPv4 proxy address")
+        if self.app_debug or self.auth_registration_enabled or self.auth_pilot_emails or self.auth_smtp is not None:
+            raise ValueError("Pilot requires debug, registration and account mail to be disabled")
+        if self.gemini_api_key.get_secret_value() or self.gemini_cost_bound is not None:
+            raise ValueError("Pilot forbids Gemini credentials and billing configuration")
+        if self.database_url or self.pilot_process is None or self.pilot_database_password_file is None:
+            raise ValueError("Pilot requires a dedicated process role and PostgreSQL password file instead of DATABASE_URL")
+        password = _pilot_database_password(self.pilot_database_password_file)
+        self.database_url = URL.create(
+            "postgresql+psycopg", PILOT_ROLES[self.pilot_process], password, "db", 5432, PILOT_DATABASE,
+        ).render_as_string(hide_password=False)
+        return self
+
+
+def _pilot_database_password(path: Path) -> str:
+    try:
+        with path.open("r", encoding="ascii") as file:
+            password = file.read(130).removesuffix("\n")
+    except (OSError, UnicodeError):
+        raise ValueError("Pilot PostgreSQL password file is unavailable or invalid") from None
+    if (not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", password)
+            or any(marker in password.lower() for marker in ("govreach", "placeholder", "change-me", "replace-"))):
+        raise ValueError("Pilot PostgreSQL password file requires an operator-provided URL-safe secret")
+    return password
+
+
+def load_settings() -> Settings:
+    if os.environ.get("APP_ENV") == "pilot":
+        return Settings(app_env="pilot", _env_file=None)
+    config = Settings()
+    if config.app_env == "pilot":
+        raise ValueError("Pilot mode requires explicit process environment opt-in")
+    return config
+
+
+settings = load_settings()
