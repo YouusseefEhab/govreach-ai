@@ -88,7 +88,7 @@ jobs:
           python -m pytest -q -s --postgres-integration \
             tests/test_auth.py tests/test_tenant_migration.py tests/test_tenant_authorization.py \
             tests/test_marketing_integration.py tests/test_account_lifecycle.py tests/test_generation_quota.py \
-            tests/test_mail_outbox.py \
+            tests/test_mail_outbox.py tests/test_pilot_recovery.py \
             tests/browser_e2e.py tests/dev_setup_smoke.py
 
   frontend:

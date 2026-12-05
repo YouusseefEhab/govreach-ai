@@ -3,6 +3,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from app.core.config import PILOT_DATABASE, PILOT_ROLES, PILOT_SCHEMA_REVISION, settings
+from app.core.recovery_guard import require_released_database
 
 
 engine = create_engine(
@@ -49,6 +50,8 @@ def verify_pilot_database(connection, *, process, require_head):
         revisions = connection.execute(text("SELECT version_num FROM public.alembic_version")).scalars().all()
         if revisions != [PILOT_SCHEMA_REVISION]:
             raise RuntimeError("Pilot PostgreSQL revision does not match this release")
+    if process in ("api", "mail"):
+        require_released_database(connection)
     if process == "api" and connection.scalar(text(
         "SELECT has_database_privilege(current_database(), 'CREATE,TEMP') OR "
         "has_table_privilege('public.alembic_version', 'INSERT,UPDATE,DELETE,TRUNCATE') OR "

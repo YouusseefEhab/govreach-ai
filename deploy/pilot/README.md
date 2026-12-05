@@ -83,6 +83,9 @@ schema is compatible. The supported recovery path otherwise is an approved,
 tested restore or forward fix. A Phase 1 worker must never receive pilot
 traffic. Keep the stack stopped if compatible recovery is unavailable.
 
+See [Backup and disaster recovery](RECOVERY.md) for encrypted archives,
+disposable restore, recovery hold, reconciliation, and retention.
+
 ## Private HTTPS path
 
 The template publishes zero host ports. The client network can reach nginx
