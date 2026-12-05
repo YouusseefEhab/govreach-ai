@@ -2,7 +2,7 @@ FROM node:24-alpine AS build
 WORKDIR /frontend
 COPY package.json package-lock.json ./
 RUN npm ci
-COPY index.html vite.config.ts tsconfig*.json ./
+COPY index.html vite.config.ts tsconfig.json tsconfig.app.json tsconfig.node.json ./
 COPY src/ ./src/
 COPY public/ ./public/
 RUN npm run build

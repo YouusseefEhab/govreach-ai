@@ -1,4 +1,4 @@
-"""Explicit entry point for the private template's API and migration job."""
+"""Explicit entry point for the private template's API, migration job and mail worker."""
 
 import os
 
@@ -9,10 +9,17 @@ def main():
 
     from app.core.config import settings
 
+    if settings.app_env != "pilot":
+        raise SystemExit("Pilot requires settings loaded in pilot mode")
     if settings.pilot_process == "api":
         import uvicorn
 
         uvicorn.run("app.main:app", host="0.0.0.0", port=8000, workers=1, proxy_headers=False, access_log=False)
+        return
+    if settings.pilot_process == "mail":
+        from app.mail_worker import run
+
+        run()
         return
 
     from alembic import command
@@ -20,7 +27,7 @@ def main():
     from sqlalchemy import text
     from sqlalchemy.exc import SQLAlchemyError
 
-    from app.core.database import engine, verify_pilot_database
+    from app.core.database import engine, grant_pilot_mail_privileges, verify_pilot_database
 
     try:
         with engine.begin() as connection:
@@ -37,6 +44,7 @@ def main():
             connection.execute(text(
                 "REVOKE DELETE ON public.generation_quota_state, public.generation_reservations FROM marketpilot_runtime"
             ))
+            grant_pilot_mail_privileges(connection)
             verify_pilot_database(connection, process="migrate", require_head=True)
     except SQLAlchemyError:
         raise SystemExit("Pilot migration failed. Check the isolated database and schema.") from None

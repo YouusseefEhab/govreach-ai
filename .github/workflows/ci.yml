@@ -82,12 +82,13 @@ jobs:
               command.upgrade(config, "head")
               command.check(config)
           with diagnostic_connection() as connection:
-              assert MigrationContext.configure(connection).get_current_revision() == "f42bc913a6e0"
+              assert MigrationContext.configure(connection).get_current_revision() == "93ce5b102a7d"
           PY
           python -m scripts.check_generation_api
           python -m pytest -q -s --postgres-integration \
             tests/test_auth.py tests/test_tenant_migration.py tests/test_tenant_authorization.py \
             tests/test_marketing_integration.py tests/test_account_lifecycle.py tests/test_generation_quota.py \
+            tests/test_mail_outbox.py \
             tests/browser_e2e.py tests/dev_setup_smoke.py
 
   frontend:

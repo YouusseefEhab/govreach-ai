@@ -50,9 +50,11 @@ services:
     environment:
       <<: *pilot-environment
       PILOT_PROCESS: api
+      AUTH_MAIL_KEYRING_FILE: /run/secrets/mail_keyring
     secrets:
       - source: database_runtime_password
         target: database_password
+      - mail_keyring
     networks: [upstream, database]
 
   migrate:
@@ -65,6 +67,21 @@ services:
       - source: database_migrator_password
         target: database_password
 
+  mail:
+    <<: *pilot-app
+    profiles: [mail]
+    # This checked-in service is fake-only. Production SMTP requires a reviewed override and relay.
+    environment:
+      <<: *pilot-environment
+      PILOT_PROCESS: mail
+      AUTH_MAIL_KEYRING_FILE: /run/secrets/mail_keyring
+      AUTH_MAIL_TRANSPORT: fake
+    secrets:
+      - source: database_mail_password
+        target: database_password
+      - mail_keyring
+    networks: [database, mail_relay]
+
   db:
     image: postgres:16
     entrypoint: ["sh", "/opt/marketpilot/database.sh", "start"]
@@ -74,7 +91,7 @@ services:
       POSTGRES_PASSWORD_FILE: /run/secrets/database_bootstrap_password
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
     networks: [database]
-    secrets: [database_bootstrap_password, database_migrator_password, database_runtime_password]
+    secrets: [database_bootstrap_password, database_migrator_password, database_runtime_password, database_mail_password]
     volumes:
       - pilot_database:/var/lib/postgresql/data
       - ./database.sh:/opt/marketpilot/database.sh:ro
@@ -96,6 +113,8 @@ networks:
           ip_range: 172.30.240.8/29
   database:
     internal: true
+  mail_relay:
+    internal: true
 
 volumes:
   pilot_database:
@@ -111,3 +130,7 @@ secrets:
     file: ${PILOT_DB_MIGRATOR_PASSWORD_FILE:?Provide an external migration password file}
   database_runtime_password:
     file: ${PILOT_DB_RUNTIME_PASSWORD_FILE:?Provide an external runtime password file}
+  database_mail_password:
+    file: ${PILOT_DB_MAIL_PASSWORD_FILE:?Provide an external mail worker password file}
+  mail_keyring:
+    file: ${PILOT_MAIL_KEYRING_FILE:?Provide an external account mail keyring}

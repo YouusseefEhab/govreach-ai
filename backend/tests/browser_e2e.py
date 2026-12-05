@@ -26,15 +26,17 @@ from starlette.responses import JSONResponse
 from starlette.staticfiles import StaticFiles
 
 from app.api.dependencies.auth import SESSION_COOKIE_NAME
+from app.api.v1.auth import get_mail_keys
 from app.core.database import get_db
 from app.core.config import settings
+from app.core.mail_crypto import MailKeys
 from app.core.security import hash_password
 from app.main import app
 from app.models import AuthSession, Business, Campaign, Membership, User
 from app.providers.gemini import get_text_provider
 from app.providers.text import GenerationError
-from app.services.account_mail import get_account_mailer
 from app.services.auth import resolve_session
+from app.services.mail_outbox import process_one
 from postgres_integration import TEST_DATABASE, TEST_URL_ENV, require_test_connection
 
 
@@ -151,13 +153,15 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
     class FakeMailer:
         def send(self, address, purpose, token):
             messages.append({"email": address, "purpose": purpose, "token": token})
+            return "accepted"
 
     mailbox = FakeMailer()
+    keys = MailKeys("test-v1", {"test-v1": bytes(range(32))})
 
-    def fake_mail_dependency():
-        return mailbox
+    def fake_mail_keys():
+        return keys
 
-    monkeypatch.setitem(app.dependency_overrides, get_account_mailer, fake_mail_dependency)
+    monkeypatch.setitem(app.dependency_overrides, get_mail_keys, fake_mail_keys)
     monkeypatch.setattr(settings, "auth_registration_enabled", False)
     monkeypatch.setattr(settings, "auth_pilot_emails", [])
     monkeypatch.setattr(settings, "auth_smtp", None)
@@ -198,7 +202,7 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
             if (
                 app.dependency_overrides.get(get_text_provider) is not fake_dependency
                 or app.dependency_overrides.get(get_db) is not test_db
-                or app.dependency_overrides.get(get_account_mailer) is not fake_mail_dependency
+                or app.dependency_overrides.get(get_mail_keys) is not fake_mail_keys
             ):
                 await JSONResponse({"detail": "Browser test isolation is unavailable"}, status_code=503)(
                     scope, receive, send,
@@ -214,6 +218,8 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
                             "provider": "fake", "provider_calls": len(provider.calls), "mail": "fake",
                         }
                     if path == "/__e2e/mail":
+                        while process_one(engine, keys, mailbox):
+                            pass
                         payload = [item for item in messages if item["email"] == req.query_params.get("email")]
                     if path == "/__e2e/revoke-membership" and req.method == "POST":
                         business_id = UUID((await req.json())["business_id"])

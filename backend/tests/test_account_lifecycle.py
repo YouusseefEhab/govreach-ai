@@ -14,13 +14,15 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies.auth import SESSION_COOKIE_NAME
+from app.api.v1.auth import get_mail_keys
 from app.core.config import AuthRateLimit, AuthSMTP, Settings, settings
 from app.core.database import get_db
+from app.core.mail_crypto import MailKeys
 from app.core.security import hash_password, verify_password
 from app.main import app
-from app.models import AccountActionToken, AuthRateLimitBucket, AuthSession, User
+from app.models import AccountActionToken, AccountMailJob, AuthRateLimitBucket, AuthSession, User
 from app.schemas.auth import AccountActionConfirmation, AccountEmailRequest
-from app.services import account_mail, accounts, auth, rate_limit
+from app.services import account_mail, accounts, auth, mail_outbox, rate_limit
 
 
 ORIGIN = "https://pilot.example.test"
@@ -42,6 +44,7 @@ class FakeMailbox:
         self.messages.append((address, purpose, token))
         if self.fail:
             raise RuntimeError(f"Transport error for {address}: {token}")
+        return "accepted"
 
 
 @pytest.fixture
@@ -56,6 +59,7 @@ def lifecycle_engine(request):
 def clock(monkeypatch):
     now = Mock(return_value=datetime(2032, 1, 1, tzinfo=timezone.utc))
     monkeypatch.setattr(auth, "utc_now", now)
+    monkeypatch.setattr(mail_outbox, "database_now", lambda db: now())
     return now
 
 
@@ -65,19 +69,32 @@ def mailbox():
 
 
 @pytest.fixture
-def client_at(lifecycle_engine, clock, mailbox, monkeypatch):
+def keys():
+    return MailKeys("synthetic-v1", {"synthetic-v1": bytes(range(32))})
+
+
+@pytest.fixture
+def client_at(lifecycle_engine, clock, mailbox, keys, monkeypatch):
     def database():
         with Session(lifecycle_engine) as db:
             yield db
 
     monkeypatch.setitem(app.dependency_overrides, get_db, database)
-    monkeypatch.setitem(app.dependency_overrides, account_mail.get_account_mailer, lambda: mailbox)
+    monkeypatch.setitem(app.dependency_overrides, get_mail_keys, lambda: keys)
     monkeypatch.setattr(settings, "auth_trusted_origin", ORIGIN)
     monkeypatch.setattr(settings, "auth_registration_enabled", False)
     monkeypatch.setattr(settings, "auth_pilot_emails", [])
 
+    class DrainingClient(TestClient):
+        def post(self, url, **kwargs):
+            response = super().post(url, **kwargs)
+            if response.status_code == 202:
+                while mail_outbox.process_one(lifecycle_engine, keys, mailbox):
+                    pass
+            return response
+
     def client_for(ip="192.0.2.1"):
-        return TestClient(app, base_url=ORIGIN, client=(ip, 50000))
+        return DrainingClient(app, base_url=ORIGIN, client=(ip, 50000))
 
     return client_for
 
@@ -122,7 +139,7 @@ def test_registration_defaults_closed_in_production_and_does_no_work(client, lif
         assert db.scalar(select(AuthRateLimitBucket.key_digest)) is None
 
 
-def test_public_capability_enables_only_a_configured_pilot_on_its_https_origin(client, monkeypatch):
+def test_public_capability_enables_only_a_configured_pilot_on_its_https_origin(client, monkeypatch, tmp_path):
     path = BASE + "/capabilities"
 
     def capability(browser):
@@ -135,9 +152,14 @@ def test_public_capability_enables_only_a_configured_pilot_on_its_https_origin(c
     monkeypatch.setattr(settings, "auth_registration_enabled", True)
     monkeypatch.setattr(settings, "auth_pilot_emails", [EMAIL])
     assert capability(client) == {"registration_enabled": False}
-    monkeypatch.setattr(settings, "auth_smtp", AuthSMTP(
-        host="mail.example.test", sender="pilot@example.test", username="fake", password=SecretStr("fake-only"),
-    ))
+    import base64
+    import json
+
+    keyring = tmp_path / "keyring.json"
+    keyring.write_text(json.dumps({"active": "test", "keys": {
+        "test": base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("="),
+    }}), encoding="ascii")
+    monkeypatch.setattr(settings, "auth_mail_keyring_file", keyring)
     assert capability(client) == {"registration_enabled": True}
     with TestClient(app, base_url="http://pilot.example.test") as insecure:
         assert capability(insecure) == {"registration_enabled": False}
@@ -297,9 +319,7 @@ def test_unverified_accounts_lose_access_even_with_an_existing_cookie(client, li
     assert login(client).status_code == 401
 
 
-def test_pre_session_checks_and_errors_never_echo_sensitive_fields(client, lifecycle_engine, mailbox, caplog, monkeypatch):
-    # Alembic's fixture configures logging before the API starts in this process.
-    monkeypatch.setattr(accounts._log, "disabled", False)
+def test_pre_session_checks_and_errors_never_echo_sensitive_fields(client, lifecycle_engine, mailbox, caplog):
     seed_user(lifecycle_engine)
     args = {"email": EMAIL}
     endpoint = "password-reset/request"
@@ -315,7 +335,9 @@ def test_pre_session_checks_and_errors_never_echo_sensitive_fields(client, lifec
     assert rejected.status_code == 422 and rejected.json() == {"detail": "Invalid authentication request."}
     assert token not in response.text + rejected.text + caplog.text
     assert "too short" not in rejected.text + caplog.text and EMAIL not in caplog.text
-    assert "Account message delivery failed" in caplog.text
+    with Session(lifecycle_engine) as db:
+        job = db.scalar(select(AccountMailJob))
+        assert job.status == "ambiguous" and job.ambiguous_at is not None
 
 
 @pytest.mark.parametrize(("path", "policy", "allowed_status"), [
@@ -371,8 +393,8 @@ def test_limiter_failure_fails_closed_before_login_or_account_work(client, lifec
 
 def test_unconfigured_mail_fails_closed_for_known_unknown_and_registration(client, lifecycle_engine, mailbox, monkeypatch):
     seed_user(lifecycle_engine)
-    monkeypatch.delitem(app.dependency_overrides, account_mail.get_account_mailer)
-    monkeypatch.setattr(settings, "auth_smtp", None)
+    monkeypatch.delitem(app.dependency_overrides, get_mail_keys)
+    monkeypatch.setattr(settings, "auth_mail_keyring_file", None)
     monkeypatch.setattr(settings, "auth_registration_enabled", True)
     monkeypatch.setattr(settings, "auth_pilot_emails", [OTHER])
     for path, address in [("password-reset/request", EMAIL), ("password-reset/request", OTHER), ("register", OTHER)]:
@@ -530,6 +552,7 @@ def test_email_validation_canonicalizes_without_provider_alias_rules():
 
 def test_smtp_adapter_uses_trusted_https_fragment_and_tls_without_sending(monkeypatch):
     transport = Mock()
+    transport.send_message.return_value = {}
     connect = Mock(return_value=transport)
     transport.__enter__ = Mock(return_value=transport)
     transport.__exit__ = Mock(return_value=False)

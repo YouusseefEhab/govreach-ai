@@ -1,5 +1,5 @@
 
-from app.models.account import AccountActionToken, AuthRateLimitBucket
+from app.models.account import AccountActionToken, AccountMailJob, AuthRateLimitBucket
 from app.models.auth_session import AuthSession
 from app.models.business import Business
 from app.models.campaign import Campaign
@@ -9,6 +9,6 @@ from app.models.membership import Membership
 from app.models.user import User
 
 __all__ = [
-    "AccountActionToken", "AuthRateLimitBucket", "AuthSession", "Business", "Campaign", "GeneratedContent",
+    "AccountActionToken", "AccountMailJob", "AuthRateLimitBucket", "AuthSession", "Business", "Campaign", "GeneratedContent",
     "GenerationQuotaState", "GenerationReservation", "Membership", "User",
 ]

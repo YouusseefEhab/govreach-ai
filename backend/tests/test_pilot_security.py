@@ -1,4 +1,6 @@
+import base64
 from hashlib import sha256
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -23,13 +25,19 @@ FORWARDED = {"X-Forwarded-Proto": "https", "X-Forwarded-For": "192.168.40.10"}
 
 
 @pytest.fixture
-def pilot_options(tmp_path):
+def pilot_options(tmp_path, monkeypatch):
     password_file = tmp_path / "test-password"
     password_file.write_text("Synthetic_" + "a1b2c3d4e5f6" * 3, encoding="ascii")
+    keyring = tmp_path / "test-keyring.json"
+    keyring.write_text(json.dumps({"active": "test", "keys": {
+        "test": base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("="),
+    }}), encoding="ascii")
+    # Host unit tests supply fixture bytes. Mount permissions are tested separately.
+    monkeypatch.setattr("app.core.mail_crypto._read_pilot_keyring", lambda path: path.read_text(encoding="ascii"))
     return dict(
         app_env="pilot", app_debug=False, database_url="", pilot_process="api",
         pilot_canonical_host=HOST, auth_trusted_origin=ORIGIN, pilot_trusted_proxy_ip=PROXY,
-        pilot_database_password_file=password_file,
+        pilot_database_password_file=password_file, auth_mail_keyring_file=keyring,
     )
 
 
@@ -56,6 +64,8 @@ def test_pilot_uses_dedicated_database_roles_and_redacts_dsn(pilot_options):
     {"pilot_trusted_proxy_ip": "10.0.0.0/8"}, {"pilot_trusted_proxy_ip": "127.0.0.1"},
     {"pilot_trusted_proxy_ip": "203.0.113.1"}, {"app_debug": True},
     {"pilot_process": None}, {"pilot_database_password_file": None},
+    {"auth_mail_keyring_file": None}, {"auth_mail_transport": "smtp"},
+    {"pilot_process": "mail"}, {"pilot_process": "mail", "auth_mail_transport": "smtp"},
     {"database_url": "postgresql+psycopg://govreach@127.0.0.1/govreach"},
     {"database_url": "sqlite://"},
     {"auth_registration_enabled": True}, {"auth_pilot_emails": ["owner@example.test"]},
@@ -86,6 +96,7 @@ def test_pilot_entry_point_rejects_implicit_development(monkeypatch):
 
 def test_pilot_entry_point_runs_one_worker_without_automatic_proxy_trust(monkeypatch):
     monkeypatch.setenv("APP_ENV", "pilot")
+    monkeypatch.setattr(settings, "app_env", "pilot")
     monkeypatch.setattr(settings, "pilot_process", "api")
     run = Mock()
     monkeypatch.setattr("uvicorn.run", run)

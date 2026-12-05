@@ -10,13 +10,14 @@ from pydantic import BaseModel, Field, SecretStr, field_validator, model_validat
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
+from app.core.mail_crypto import MailUnavailable, load_mail_keys
 from app.core.security import normalize_email, validate_mailbox
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 PILOT_DATABASE = "marketpilot_pilot"
-PILOT_ROLES = {"api": "marketpilot_runtime", "migrate": "marketpilot_migrator"}
-PILOT_SCHEMA_REVISION = "f42bc913a6e0"
+PILOT_ROLES = {"api": "marketpilot_runtime", "migrate": "marketpilot_migrator", "mail": "marketpilot_mail"}
+PILOT_SCHEMA_REVISION = "93ce5b102a7d"
 _PRIVATE_V4 = tuple(IPv4Network(block) for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 
@@ -28,11 +29,18 @@ class AuthRateLimit(BaseModel):
 
 
 class AuthSMTP(BaseModel):
+    model_config = SettingsConfigDict(extra="forbid", hide_input_in_errors=True)
+
     host: str = Field(min_length=1)
     sender: str = Field(min_length=1, max_length=254)
     port: int = Field(default=465, gt=0, le=65535)
     username: str = Field(min_length=1)
     password: SecretStr = Field(min_length=1)
+
+    @field_validator("sender")
+    @classmethod
+    def validate_sender(cls, value: str) -> str:
+        return validate_mailbox(value)
 
 
 class GenerationLimits(BaseModel):
@@ -67,7 +75,7 @@ class Settings(BaseSettings):
     database_url: str = Field(default="", repr=False, exclude=True)
     pilot_canonical_host: str | None = None
     pilot_trusted_proxy_ip: IPv4Address | None = None
-    pilot_process: Literal["api", "migrate"] | None = None
+    pilot_process: Literal["api", "migrate", "mail"] | None = None
     pilot_database_password_file: Path | None = None
     auth_trusted_origin: str | None = None
     auth_idle_timeout_seconds: int = Field(default=1800, gt=0)
@@ -75,6 +83,9 @@ class Settings(BaseSettings):
     auth_registration_enabled: bool = False
     auth_pilot_emails: list[str] = Field(default_factory=list)
     auth_smtp: AuthSMTP | None = None
+    auth_mail_keyring_file: Path | None = None
+    auth_mail_transport: Literal["fake", "smtp"] | None = None
+    auth_mail_smtp_file: Path | None = None
     auth_verification_ttl_seconds: int = Field(default=1800, gt=0, le=3600)
     auth_reset_ttl_seconds: int = Field(default=900, gt=0, le=1800)
     auth_login_limit: AuthRateLimit = AuthRateLimit(per_ip=30, per_account=8)
@@ -133,6 +144,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_profile(self):
+        if self.auth_smtp is not None:
+            raise ValueError("Use the dedicated mail worker and its external SMTP file")
+        if self.app_env != "pilot" or self.pilot_process != "mail":
+            if self.auth_mail_transport == "smtp" or self.auth_mail_smtp_file is not None:
+                raise ValueError("SMTP configuration is restricted to the pilot mail worker")
         if self.app_env == "development":
             if not self.database_url:
                 raise ValueError("Development requires DATABASE_URL")
@@ -146,12 +162,22 @@ class Settings(BaseSettings):
         proxy = self.pilot_trusted_proxy_ip
         if proxy is None or not any(proxy in network for network in _PRIVATE_V4):
             raise ValueError("Pilot requires one exact private IPv4 proxy address")
-        if self.app_debug or self.auth_registration_enabled or self.auth_pilot_emails or self.auth_smtp is not None:
-            raise ValueError("Pilot requires debug, registration and account mail to be disabled")
+        if self.app_debug or self.auth_registration_enabled or self.auth_pilot_emails:
+            raise ValueError("Pilot requires debug and registration to be disabled")
         if self.gemini_api_key.get_secret_value() or self.gemini_cost_bound is not None:
             raise ValueError("Pilot forbids Gemini credentials and billing configuration")
         if self.database_url or self.pilot_process is None or self.pilot_database_password_file is None:
             raise ValueError("Pilot requires a dedicated process role and PostgreSQL password file instead of DATABASE_URL")
+        if self.pilot_process in ("api", "mail"):
+            try:
+                load_mail_keys(self.auth_mail_keyring_file, pilot=True)
+            except MailUnavailable:
+                raise ValueError("Pilot requires a valid external account-mail keyring") from None
+        if self.pilot_process == "mail" and (
+            self.auth_mail_transport is None
+            or (self.auth_mail_transport == "smtp") != (self.auth_mail_smtp_file is not None)
+        ):
+            raise ValueError("Pilot mail requires a transport and an external SMTP file only for SMTP mode")
         password = _pilot_database_password(self.pilot_database_password_file)
         self.database_url = URL.create(
             "postgresql+psycopg", PILOT_ROLES[self.pilot_process], password, "db", 5432, PILOT_DATABASE,

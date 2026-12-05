@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from sqlalchemy.exc import SQLAlchemyError
@@ -16,9 +16,10 @@ from app.api.dependencies.auth import (
     require_login_origin,
 )
 from app.core.config import AuthRateLimit, settings
+from app.core.mail_crypto import MailKeys, MailUnavailable, load_mail_keys
 from app.schemas.auth import AccountActionConfirmation, AccountEmailRequest, AccountRequestAccepted, AuthCapabilities, LoginRequest, SessionRead, UserRead
 from app.services import accounts, auth, rate_limit
-from app.services.account_mail import AccountMailer, AccountPurpose, MailUnavailable, get_account_mailer
+from app.services.account_mail import AccountPurpose
 from app.services.auth import AuthContext, InvalidCredentials, InvalidSession, refresh_session, revoke_session, start_session
 
 
@@ -57,7 +58,13 @@ _account_errors = {403: {"description": "Account request not allowed"}, 415: {"d
                    429: {"description": "Too many attempts"}, 503: {"description": "Authentication unavailable"}}
 _confirm_errors = {**_account_errors, 400: {"description": "Invalid or expired account link"}}
 _account_origin = Depends(require_account_origin)
-Mailer = Annotated[AccountMailer, Depends(get_account_mailer)]
+
+
+def get_mail_keys() -> MailKeys:
+    return load_mail_keys(settings.auth_mail_keyring_file, pilot=settings.app_env == "pilot")
+
+
+MailEncryption = Annotated[MailKeys, Depends(get_mail_keys)]
 
 
 def _limit(db: DatabaseSession, request: Request, operation: str, email: str, policy: AuthRateLimit) -> None:
@@ -78,11 +85,15 @@ def _session_response(session: AuthContext, idle_until: datetime, absolute_until
 
 @router.get("/capabilities", response_model=AuthCapabilities)
 def capabilities(request: Request):
-    return AuthCapabilities(registration_enabled=(
-        request.url.scheme == "https" and f"https://{request.url.netloc}" == settings.auth_trusted_origin
-        and settings.auth_registration_enabled and bool(settings.auth_pilot_emails)
-        and settings.auth_smtp is not None
-    ))
+    enabled = False
+    if (request.url.scheme == "https" and f"https://{request.url.netloc}" == settings.auth_trusted_origin
+            and settings.auth_registration_enabled and settings.auth_pilot_emails):
+        try:
+            get_mail_keys()
+            enabled = True
+        except MailUnavailable:
+            pass
+    return AuthCapabilities(registration_enabled=enabled)
 
 
 @router.post(
@@ -132,18 +143,18 @@ def logout(session: Annotated[AuthContext, Depends(require_csrf)], db: DatabaseS
     dependencies=[_account_origin, Depends(_require_pilot_registration)], responses=_account_errors,
     description="Request a closed-pilot account. Eligible addresses receive a link to set a password and verify the mailbox.",
 )
-def register(data: AccountEmailRequest, db: DatabaseSession, request: Request, tasks: BackgroundTasks, mailer: Mailer):
+def register(data: AccountEmailRequest, db: DatabaseSession, request: Request, keys: MailEncryption):
     _limit(db, request, "register", data.email, settings.auth_registration_limit)
-    tasks.add_task(accounts.prepare_and_send, db.get_bind(), mailer, data.email, "verify_email", registration=True)
+    accounts.enqueue_action(db, keys, data.email, "verify_email", registration=True)
     return AccountRequestAccepted()
 
 
 def _request_link(
-    data: AccountEmailRequest, db: DatabaseSession, request: Request, tasks: BackgroundTasks, mailer: Mailer,
+    data: AccountEmailRequest, db: DatabaseSession, request: Request, keys: MailKeys,
     purpose: AccountPurpose, policy: AuthRateLimit,
 ) -> AccountRequestAccepted:
     _limit(db, request, f"{purpose}:request", data.email, policy)
-    tasks.add_task(accounts.prepare_and_send, db.get_bind(), mailer, data.email, purpose)
+    accounts.enqueue_action(db, keys, data.email, purpose)
     return AccountRequestAccepted()
 
 
@@ -152,9 +163,9 @@ def _request_link(
     dependencies=[_account_origin], responses=_account_errors,
 )
 def request_verification(
-    data: AccountEmailRequest, db: DatabaseSession, request: Request, tasks: BackgroundTasks, mailer: Mailer,
+    data: AccountEmailRequest, db: DatabaseSession, request: Request, keys: MailEncryption,
 ):
-    return _request_link(data, db, request, tasks, mailer, "verify_email", settings.auth_verification_limit)
+    return _request_link(data, db, request, keys, "verify_email", settings.auth_verification_limit)
 
 
 @router.post(
@@ -162,9 +173,9 @@ def request_verification(
     dependencies=[_account_origin], responses=_account_errors,
 )
 def request_password_reset(
-    data: AccountEmailRequest, db: DatabaseSession, request: Request, tasks: BackgroundTasks, mailer: Mailer,
+    data: AccountEmailRequest, db: DatabaseSession, request: Request, keys: MailEncryption,
 ):
-    return _request_link(data, db, request, tasks, mailer, "reset_password", settings.auth_recovery_limit)
+    return _request_link(data, db, request, keys, "reset_password", settings.auth_recovery_limit)
 
 
 def _confirm_link(

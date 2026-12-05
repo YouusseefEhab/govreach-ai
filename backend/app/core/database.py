@@ -8,7 +8,8 @@ from app.core.config import PILOT_DATABASE, PILOT_ROLES, PILOT_SCHEMA_REVISION, 
 engine = create_engine(
     settings.database_url,
     pool_pre_ping=True,
-    **({"hide_parameters": True, "connect_args": {"connect_timeout": 5, "options": "-csearch_path=public"}}
+    hide_parameters=True,
+    **({"connect_args": {"connect_timeout": 5, "options": "-csearch_path=public"}}
        if settings.app_env == "pilot" else {}),
 )
 
@@ -55,3 +56,33 @@ def verify_pilot_database(connection, *, process, require_head):
         "has_table_privilege('public.generation_reservations', 'DELETE,TRUNCATE')"
     )):
         raise RuntimeError("Pilot PostgreSQL runtime has unsafe privileges")
+    if process == "mail" and connection.scalar(text("""
+        SELECT has_database_privilege(current_database(), 'CREATE,TEMP')
+            OR EXISTS (
+                SELECT FROM pg_class AS relation JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+                WHERE namespace.nspname = 'public' AND relation.relkind IN ('r', 'p', 'v', 'm', 'f')
+                    AND relation.relname NOT IN ('account_mail_outbox', 'account_mail_eligible', 'alembic_version')
+                    AND (has_table_privilege(relation.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                         OR has_any_column_privilege(relation.oid, 'SELECT,INSERT,UPDATE,REFERENCES'))
+            )
+            OR has_table_privilege('public.account_mail_outbox', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+            OR EXISTS (
+                SELECT FROM unnest(ARRAY['id', 'token_digest', 'purpose', 'expires_at', 'created_at']) AS col
+                WHERE has_column_privilege('public.account_mail_outbox', col, 'UPDATE')
+            )
+            OR has_table_privilege('public.account_mail_eligible', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+            OR has_table_privilege('public.alembic_version', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+    """)):
+        raise RuntimeError("Pilot PostgreSQL mail role has unsafe privileges")
+
+
+def grant_pilot_mail_privileges(connection, *, runtime_role=PILOT_ROLES["api"], mail_role=PILOT_ROLES["mail"]):
+    quote = connection.dialect.identifier_preparer.quote_identifier
+    runtime, mail = quote(runtime_role), quote(mail_role)
+    connection.execute(text(f"REVOKE ALL ON account_mail_eligible FROM {runtime}"))
+    connection.execute(text(f"REVOKE DELETE ON account_mail_outbox FROM {runtime}"))
+    connection.execute(text(f"GRANT SELECT ON account_mail_outbox, account_mail_eligible, alembic_version TO {mail}"))
+    connection.execute(text(f"""
+        GRANT UPDATE (status, attempts, next_attempt_at, claim_id, lease_expires_at, updated_at,
+                      ambiguous_at, key_version, ciphertext) ON account_mail_outbox TO {mail}
+    """))

@@ -4,8 +4,8 @@ MarketPilot AI is a private prototype. Keep the development stack on loopback.
 A restricted pilot requires a separate deployment review. The Compose file and
 local account provisioning command are intended for workstation development.
 The [private-pilot ingress template](deploy/pilot/README.md) uses separate
-services and has no published ports. Keep registration, SMTP, and live Gemini
-disabled in that profile.
+services and has no published ports. Keep registration and live Gemini
+disabled. The checked-in mail worker uses fake delivery.
 
 ## Sessions and tenant access
 
@@ -31,8 +31,10 @@ disabled in that profile.
 - Registration defaults to closed. An enabled pilot requires an explicit,
   validated mailbox allowlist and reviewed delivery configuration. Verification
   and recovery use short-lived, purpose-bound, single-use tokens stored as
-  digests. Password reset revokes existing sessions. Account requests use generic
-  responses. Content, status, and timing should still be reviewed for side channels.
+  digests. The transactional outbox stores a short-lived authenticated-encrypted
+  delivery envelope using a separate external keyring. Password reset revokes
+  existing sessions and sibling links. Public responses stay generic. Differences
+  in database work can still create timing side channels.
 - Shared PostgreSQL rate limits protect login and account actions. Loopback
   Vite strips forwarded headers. A deployed proxy needs explicit trust and
   client-identity handling before relying on per-IP controls.

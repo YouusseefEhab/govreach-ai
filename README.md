@@ -171,7 +171,7 @@ to exercise generation.
 | --- | --- | --- |
 | Developer-local | Root `.env`, loopback Compose PostgreSQL, personal local CA, exact Vite origin | Private local account provisioning, signup and SMTP off, live Gemini disabled |
 | Isolated test / CI | SQLite by default. Explicit `MARKETPILOT_TEST_DATABASE_URL` selects disposable PostgreSQL. Browser tests use an ephemeral certificate and loopback services | Synthetic accounts and fake AI and mail. The proxy smoke refuses the developer database |
-| Restricted pilot | Separate PostgreSQL, an approved HTTPS origin, a trusted proxy, and operator-managed secrets | Signup stays off until explicitly approved. Optional enablement requires a validated allowlist and a reviewed delivery configuration. Paid generation remains disabled |
+| Restricted pilot | Separate PostgreSQL, an approved HTTPS origin, a trusted proxy, and operator-managed secrets | The pilot profile keeps signup and paid generation closed. The checked-in mail service uses fake delivery |
 | Production | Separate managed database, TLS termination, trusted proxy identity, backups, and secret management | Signup off by default. Production readiness and paid generation require separate approval |
 
 `DATABASE_URL` is required by the API and Alembic. Set
@@ -183,8 +183,8 @@ containing them continue to load.
 | Optional backend settings | Purpose and defaults |
 | --- | --- |
 | `AUTH_IDLE_TIMEOUT_SECONDS`, `AUTH_ABSOLUTE_TIMEOUT_SECONDS` | 1800 and 43200 seconds. Idle must not exceed absolute. |
-| `AUTH_REGISTRATION_ENABLED`, `AUTH_PILOT_EMAILS` | `false` and an empty JSON array. An enabled pilot needs an explicit allowlist. |
-| `AUTH_SMTP` | Unset by default. A pilot JSON object uses `host`, `port` (465 by default), `sender`, `username`, and `password`. Source mail credentials outside the repository through approved secret management. |
+| `AUTH_REGISTRATION_ENABLED`, `AUTH_PILOT_EMAILS` | `false` and an empty JSON array. Isolated registration tests can opt in with synthetic allowlisted addresses. |
+| `AUTH_MAIL_KEYRING_FILE` | External versioned encryption keyring. Required in pilot API and mail processes. Without it, account link requests fail closed. |
 | `AUTH_VERIFICATION_TTL_SECONDS`, `AUTH_RESET_TTL_SECONDS` | 1800 and 900 seconds. |
 | `AUTH_LOGIN_LIMIT`, `AUTH_REGISTRATION_LIMIT`, `AUTH_VERIFICATION_LIMIT`, `AUTH_RECOVERY_LIMIT` | Optional JSON objects using `window_seconds`, `per_ip`, and `per_account`. See [authentication](#authentication-and-tenant-access) for defaults. |
 | `GENERATION_LIMITS` | Optional JSON object. See [generation limits](#generation-limits-and-cost-reservations). |
@@ -360,15 +360,15 @@ writes, including logout.
 
 | POST endpoint under `/api/v1/auth` | JSON fields | Result |
 | --- | --- | --- |
-| `/register` | `email` | `403` while registration is closed. An eligible address receives a verification link when the pilot is enabled. |
+| `/register` | `email` | `403` while registration is closed. Isolated fake-mail tests exercise the eligible signup workflow. |
 | `/verification/request` | `email` | Generic `202` for eligible, ineligible, and unknown addresses. |
 | `/verification/confirm` | `email`, `token`, `password` | Verifies the mailbox and sets the first usable password. Returns `204`. |
 | `/password-reset/request` | `email` | Generic `202`. Only active, verified accounts receive a reset link. |
 | `/password-reset/confirm` | `email`, `token`, `password` | Sets the new password, revokes all sessions, and returns `204`. |
 
-Keep `AUTH_REGISTRATION_ENABLED=false` until the rollout is approved. Enabling
-the pilot also requires a nonempty `AUTH_PILOT_EMAILS` JSON array of explicitly
-invited addresses. Registration accepts an email address only. The mailbox
+The pilot profile requires `AUTH_REGISTRATION_ENABLED=false`. Testing the
+registration flow requires a nonempty `AUTH_PILOT_EMAILS` JSON array of
+synthetic addresses. Registration accepts an email address only. The mailbox
 holder sets the password during verification. Existing unverified accounts and
 their sessions cannot sign in or use private APIs until mailbox verification.
 Use bare ASCII addresses with a dot-atom local part and a multi-label DNS
@@ -383,11 +383,19 @@ operator correction before links can be sent.
 New passwords must be 15 to 128 characters and pass a small built-in common
 password check. Passwords are hashed with Argon2id.
 
-Configure `AUTH_SMTP` through secret configuration as a JSON object containing
-`host`, `sender`, `username`, `password`, and optionally `port` (default `465`).
-The adapter requires authenticated SMTP over TLS. A request for email delivery
-returns `503` when mail configuration is absent. Delivery uses an in-process
-background task. After a delivery failure or worker restart, request a new link.
+Account verification and recovery requests commit a token digest and encrypted
+delivery job before returning the generic `202`. A separate worker delivers the
+message. A keyring or queue write failure returns a generic `503`. Later delivery
+failures do not change the public response. Synthetic development and tests use
+fake mail. The [private-pilot mail runbook](deploy/pilot/README.md#account-mail)
+describes isolated worker setup, leases, key rotation, and recovery.
+
+PostgreSQL account-link requests use a 300 ms lock timeout and a 1.5 second
+per-statement timeout during enqueue. A timeout returns the same redacted
+`503` and leaves the request unaccepted. Healthy eligible and unknown
+mailboxes receive the same `202`. Account-specific contention can still produce
+observable timing and status differences. The path does not promise
+constant-time responses.
 Verification and reset links default to 30 and 15 minutes respectively, controlled
 by `AUTH_VERIFICATION_TTL_SECONDS` and `AUTH_RESET_TTL_SECONDS`. The confirmation
 pages remove the fragment before rendering and keep its contents in memory
@@ -541,7 +549,7 @@ servers stopped. Replace its pytest invocation with:
 ```
 
 The smoke parses a copy of the root template, migrates a new PostgreSQL schema
-to `f42bc913a6e0`, and starts temporary FastAPI and Vite listeners on ports
+to `93ce5b102a7d`, and starts temporary FastAPI and Vite listeners on ports
 8444 and 8443. It checks TLS trust through the real proxy, the health endpoint,
 closed registration, authenticated business and campaign creation, and fake
 bilingual generation. It refuses occupied ports and confirms a per-run marker

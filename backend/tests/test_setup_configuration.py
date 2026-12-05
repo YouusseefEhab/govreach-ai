@@ -68,3 +68,22 @@ def test_repository_guard_rejects_private_git_candidates_without_reading_them(mo
     monkeypatch.setattr(Path, "read_bytes", unexpected_read)
     assert guard.main() == 1
     assert set(capsys.readouterr().out.splitlines()) == {f"{name}: excluded local file" for name in files}
+
+
+def test_repository_guard_detects_mail_keyring_under_ordinary_filename(monkeypatch, tmp_path, capsys):
+    from base64 import urlsafe_b64encode
+    import json
+
+    spec = spec_from_file_location("repository_guard", PROJECT_ROOT / "scripts" / "check_repository.py")
+    guard = module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    scheme = {"active": "v1", "keys": {"v1": "<placeholder>"}}
+    (tmp_path / "example.json").write_text(json.dumps(scheme), encoding="ascii")
+    scheme["keys"]["v1"] = urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
+    (tmp_path / "ordinary.json").write_text(json.dumps(scheme), encoding="ascii")
+    monkeypatch.setattr(guard, "ROOT", tmp_path)
+    monkeypatch.setattr(guard.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        stdout=b"example.json\x00ordinary.json\x00",
+    ))
+    assert guard.main() == 1
+    assert capsys.readouterr().out.strip() == "ordinary.json: possible credential; value suppressed"

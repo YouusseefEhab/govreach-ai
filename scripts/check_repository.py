@@ -3,6 +3,7 @@
 This is a focused repository guard, not a complete secret-scanning product.
 """
 
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -40,6 +41,21 @@ def is_excluded(path: Path) -> bool:
     )
 
 
+def has_mail_keyring(data: bytes) -> bool:
+    if not data.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"{"):
+        return False
+    try:
+        document = json.loads(data)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(document, dict) or not isinstance(document.get("active"), str):
+        return False
+    keys = document.get("keys")
+    return isinstance(keys, dict) and any(
+        isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", key) for key in keys.values()
+    )
+
+
 def main():
     result = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
@@ -61,7 +77,8 @@ def main():
         if not absolute.is_file():
             continue
         data = absolute.read_bytes()
-        if any(pattern.search(data) for pattern in TOKEN_PATTERNS) or any(secret in data for secret in secrets):
+        if (any(pattern.search(data) for pattern in TOKEN_PATTERNS) or any(secret in data for secret in secrets)
+                or has_mail_keyring(data)):
             findings.append((name, "possible credential; value suppressed"))
     if findings:
         for name, reason in findings:

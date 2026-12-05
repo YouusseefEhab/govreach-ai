@@ -17,16 +17,40 @@ pilot_read_password() {
 pilot_bootstrap=$(pilot_read_password /run/secrets/database_bootstrap_password) &&
 pilot_migrator=$(pilot_read_password /run/secrets/database_migrator_password) &&
 pilot_runtime=$(pilot_read_password /run/secrets/database_runtime_password) &&
+pilot_mail=$(pilot_read_password /run/secrets/database_mail_password) &&
 [ "$pilot_bootstrap" != "$pilot_migrator" ] &&
 [ "$pilot_bootstrap" != "$pilot_runtime" ] &&
-[ "$pilot_migrator" != "$pilot_runtime" ] || {
-    echo 'Pilot PostgreSQL requires three distinct operator-provided password files.' >&2
+[ "$pilot_bootstrap" != "$pilot_mail" ] &&
+[ "$pilot_migrator" != "$pilot_runtime" ] &&
+[ "$pilot_migrator" != "$pilot_mail" ] &&
+[ "$pilot_runtime" != "$pilot_mail" ] || {
+    echo 'Pilot PostgreSQL requires four distinct operator-provided password files.' >&2
     exit 1
 }
 
 if [ "${1:-}" = start ]; then
-    unset pilot_bootstrap pilot_migrator pilot_runtime
+    unset pilot_bootstrap pilot_migrator pilot_runtime pilot_mail
     exec docker-entrypoint.sh postgres
+fi
+
+pilot_create_mail_role() {
+    PILOT_MAIL_ROLE_PASSWORD="$pilot_mail" psql -X -v ON_ERROR_STOP=1 --username marketpilot_bootstrap --dbname marketpilot_pilot <<'SQL'
+\getenv mail_password PILOT_MAIL_ROLE_PASSWORD
+BEGIN;
+SELECT pg_advisory_xact_lock(2070405);
+SELECT NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'marketpilot_mail') AS create_mail_role \gset
+\if :create_mail_role
+CREATE ROLE marketpilot_mail LOGIN PASSWORD :'mail_password';
+\endif
+GRANT CONNECT ON DATABASE marketpilot_pilot TO marketpilot_mail;
+GRANT USAGE ON SCHEMA public TO marketpilot_mail;
+COMMIT;
+SQL
+}
+
+if [ "${1:-}" = mail-role ]; then
+    pilot_create_mail_role
+    exit 0
 fi
 
 # Invoked by the official PostgreSQL entry point on a fresh pilot volume.
@@ -46,4 +70,5 @@ ALTER DEFAULT PRIVILEGES FOR ROLE marketpilot_migrator IN SCHEMA public
 ALTER DEFAULT PRIVILEGES FOR ROLE marketpilot_migrator IN SCHEMA public
     GRANT USAGE, SELECT ON SEQUENCES TO marketpilot_runtime;
 SQL
-unset pilot_bootstrap pilot_migrator pilot_runtime
+pilot_create_mail_role
+unset pilot_bootstrap pilot_migrator pilot_runtime pilot_mail

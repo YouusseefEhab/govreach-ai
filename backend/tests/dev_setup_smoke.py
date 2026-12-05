@@ -18,7 +18,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.main import app
 from app.providers.gemini import get_text_provider
-from app.services.account_mail import get_account_mailer
+from app.api.v1.auth import get_mail_keys
 from browser_e2e import FRONTEND, make_test_certificate, serve_loopback
 from postgres_integration import require_test_connection
 from scripts.diagnostic_auth import seed_user
@@ -47,7 +47,7 @@ def test_vite_proxy_smoke(request, provider, monkeypatch, tmp_path):
     email = "proxy-smoke@example.test"
     with Session(engine) as db, db.begin():
         require_test_connection(db.connection(), schema)
-        assert MigrationContext.configure(db.connection()).get_current_revision() == "f42bc913a6e0"
+        assert MigrationContext.configure(db.connection()).get_current_revision() == "93ce5b102a7d"
         _, password = seed_user(db, email)
 
     def isolated_db():
@@ -59,14 +59,14 @@ def test_vite_proxy_smoke(request, provider, monkeypatch, tmp_path):
         pytest.fail("The closed proxy smoke test must never need a mail transport.")
 
     monkeypatch.setitem(app.dependency_overrides, get_db, isolated_db)
-    monkeypatch.setitem(app.dependency_overrides, get_account_mailer, no_mail)
+    monkeypatch.setitem(app.dependency_overrides, get_mail_keys, no_mail)
     monkeypatch.setattr(settings, "auth_registration_enabled", False)
     marker = token_hex(16)
 
     async def smoke_app(scope, receive, send):
         if (app.dependency_overrides.get(get_text_provider, lambda: None)() is not provider
                 or provider.provider_name != "fake" or app.dependency_overrides.get(get_db) is not isolated_db
-                or app.dependency_overrides.get(get_account_mailer) is not no_mail):
+                or app.dependency_overrides.get(get_mail_keys) is not no_mail):
             await JSONResponse({"detail": "Smoke isolation unavailable"}, status_code=503)(scope, receive, send)
         elif scope["path"] == "/health":
             await JSONResponse({"status": "healthy"}, headers={"X-MarketPilot-Smoke": marker})(scope, receive, send)
