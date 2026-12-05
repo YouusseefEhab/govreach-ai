@@ -8,6 +8,7 @@ from app.api.dependencies.auth import CurrentSession, DatabaseSession
 from app.api.dependencies.tenant import BUSINESS_ERRORS, CsrfSession, PrivateRoute
 from app.models import Business, Membership
 from app.schemas.business import BusinessCreate, BusinessRead, BusinessUpdate
+from app.services import security_audit
 from app.services.auth import lock_live_session, recheck_locked_session
 from app.services.tenant import BusinessNotFound, get_tenant, require_role
 
@@ -41,6 +42,8 @@ def create_business(data: BusinessCreate, session: CsrfSession, db: DatabaseSess
     lock_live_session(db, session.user.id, session.session_id)
     business = Business(**data.model_dump(mode="json"))
     db.add(Membership(business=business, user_id=session.user.id, role="owner"))
+    db.flush()
+    security_audit.append(db, "membership_created", actor=session.user.id, business=business.id)
     db.commit()
     return business_response(business, "owner")
 

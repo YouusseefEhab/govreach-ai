@@ -47,7 +47,7 @@ def test_vite_proxy_smoke(request, provider, monkeypatch, tmp_path):
     email = "proxy-smoke@example.test"
     with Session(engine) as db, db.begin():
         require_test_connection(db.connection(), schema)
-        assert MigrationContext.configure(db.connection()).get_current_revision() == "93ce5b102a7d"
+        assert MigrationContext.configure(db.connection()).get_current_revision() == "b7e4c92af016"
         _, password = seed_user(db, email)
 
     def isolated_db():

@@ -27,7 +27,7 @@ def main():
     from sqlalchemy import text
     from sqlalchemy.exc import SQLAlchemyError
 
-    from app.core.database import engine, grant_pilot_mail_privileges, verify_pilot_database
+    from app.core.database import engine, grant_pilot_audit_privileges, grant_pilot_mail_privileges, verify_pilot_database
 
     try:
         with engine.begin() as connection:
@@ -45,6 +45,7 @@ def main():
                 "REVOKE DELETE ON public.generation_quota_state, public.generation_reservations FROM marketpilot_runtime"
             ))
             grant_pilot_mail_privileges(connection)
+            grant_pilot_audit_privileges(connection)
             verify_pilot_database(connection, process="migrate", require_head=True)
     except SQLAlchemyError:
         raise SystemExit("Pilot migration failed. Check the isolated database and schema.") from None

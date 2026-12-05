@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.v1.auth import router as auth_router
@@ -11,7 +12,9 @@ from app.api.v1.campaigns import router as campaigns_router
 from app.api.v1.generation import router as generation_router
 from app.core.config import settings
 from app.core.database import engine, verify_pilot_database
+from app.core.mail_crypto import MailUnavailable
 from app.core.pilot_ingress import PilotIngress
+from app.core.readiness import verify_readiness
 
 
 @asynccontextmanager
@@ -57,6 +60,9 @@ def create_app():
     application.include_router(businesses_router, prefix="/api/v1")
     application.add_api_route("/", root)
     application.add_api_route("/health", health)
+    application.add_api_route(
+        "/ready", ready, include_in_schema=False,
+    )
     return application
 
 
@@ -66,6 +72,14 @@ def root():
 
 def health():
     return {"status": "healthy"}
+
+
+def ready():
+    try:
+        verify_readiness()
+    except (SQLAlchemyError, RuntimeError, MailUnavailable, OSError):
+        return JSONResponse({"status": "unavailable"}, status_code=503, headers={"Cache-Control": "no-store"})
+    return JSONResponse({"status": "ready"}, headers={"Cache-Control": "no-store"})
 
 
 app = create_app()

@@ -14,7 +14,7 @@ import tempfile
 import psycopg
 from psycopg import sql
 
-from app.core.recovery_guard import HOLD_PREFIX, HOLD_QUERY
+from app.core.recovery_guard import HOLD_PREFIX, HOLD_QUERY, PILOT_SCHEMA_REVISION
 from scripts.pilot_retention import prune_batch
 
 
@@ -22,13 +22,13 @@ ROOT = Path(__file__).resolve().parents[2]
 PILOT = "marketpilot_pilot"
 REHEARSAL = "marketpilot_restore_rehearsal"
 DISPOSABLE_MARKER = "marketpilot-disposable-restore-target"
-REVISION = "93ce5b102a7d"
+REVISION = PILOT_SCHEMA_REVISION
 MAX_ARCHIVE = 256 * 1024 * 1024
 TOOL_TIMEOUT = 3600
 TABLES = (
     "alembic_version", "users", "businesses", "memberships", "campaigns", "generated_contents",
     "auth_sessions", "account_action_tokens", "account_mail_outbox", "auth_rate_limit_buckets",
-    "generation_quota_state", "generation_reservations",
+    "generation_quota_state", "generation_reservations", "security_audit_events",
 )
 FOREIGN_KEYS = {
     ("memberships", "business_id", "businesses", "id", "r"),
@@ -269,6 +269,10 @@ def invalidate_credentials(connection) -> dict[str, int]:
                 ciphertext = NULL, key_version = NULL, claim_id = NULL, lease_expires_at = NULL, updated_at = now()
             WHERE status IN ('queued', 'sending', 'dispatching')
         """).rowcount
+        connection.execute("""
+            INSERT INTO public.security_audit_events (id, action, outcome, occurred_at)
+            VALUES (gen_random_uuid(), 'restore_invalidation', 'success', clock_timestamp())
+        """)
     return {"revoked_sessions": revoked, "invalidated_links": consumed, "disabled_users": disabled, "held_mail": held_mail}
 
 

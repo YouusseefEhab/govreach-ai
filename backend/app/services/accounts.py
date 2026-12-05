@@ -13,7 +13,7 @@ from app.core.config import settings
 from app.core.mail_crypto import MailKeys, MailUnavailable
 from app.core.security import hash_password, normalize_email, validate_mailbox
 from app.models import AccountActionToken, AccountMailJob, AuthSession, User
-from app.services import auth
+from app.services import auth, security_audit
 from app.services.account_mail import AccountPurpose
 
 
@@ -97,6 +97,8 @@ def enqueue_action(db: Session, keys: MailKeys, email: str, purpose: AccountPurp
         job.ciphertext = envelope
     # Suppressed requests also exercise durable queue writes and store no recipient or token.
     db.add(job)
+    action = "recovery_requested" if purpose == "reset_password" else "verification_requested"
+    security_audit.append(db, action)
     db.commit()
 
 
@@ -149,4 +151,8 @@ def confirm_action(db: Session, email: str, token: str, password: str, purpose: 
         AccountMailJob.token_digest.in_(digests), AccountMailJob.status.in_(("queued", "sending")),
     ).values(status="cancelled", claim_id=None, lease_expires_at=None, ciphertext=None, key_version=None, updated_at=now))
     # An authorized dispatch may already have reached SMTP. Preserve its fence and audit outcome.
+    action = "verification_confirmed" if purpose == "verify_email" else "recovery_confirmed"
+    security_audit.append(db, action, actor=user.id)
+    if purpose == "reset_password":
+        security_audit.append(db, "sessions_revoked", actor=user.id)
     db.commit()

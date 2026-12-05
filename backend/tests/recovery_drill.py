@@ -16,6 +16,7 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from fastapi.testclient import TestClient
 import pytest
+from psycopg.errors import InsufficientPrivilege
 from sqlalchemy import create_engine, select
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session
@@ -23,7 +24,7 @@ from sqlalchemy.orm import Session
 from app.api.dependencies.auth import SESSION_COOKIE_NAME
 from app.api.v1.auth import get_mail_keys
 from app.core.config import settings
-from app.core.database import Base, get_db
+from app.core.database import Base, get_db, grant_pilot_audit_privileges
 from app.core.mail_crypto import MailKeys
 from app.core.recovery_guard import HOLD_QUERY, require_released_database
 from app.core.security import hash_password
@@ -32,6 +33,7 @@ from app.models import AccountMailJob, Business, Campaign, GenerationQuotaState,
 from app.services import auth, mail_outbox
 from scripts import pilot_recovery as recovery
 from scripts.diagnostic_auth import DIAGNOSTIC_ORIGIN, seed_user, sign_in
+from scripts.pilot_monitor import read_audit, summary
 
 
 SOURCE_MARKER = "marketpilot-disposable-backup-source"
@@ -148,7 +150,7 @@ def test_encrypted_restoration_and_security_reconciliation(targets, tmp_path, mo
             now = auth.utc_now()
             db.add(GenerationReservation(
                 id=reserved, user_id=owner, business_id=business_id, charge_microusd=11,
-                reserved_at=now, review_after=now + timedelta(minutes=5),
+                reserved_at=now, review_after=now,
                 window_start=now.replace(hour=0, minute=0, second=0, microsecond=0),
             ))
             db.get(GenerationQuotaState, 1).spent_microusd += 11
@@ -159,6 +161,38 @@ def test_encrypted_restoration_and_security_reconciliation(targets, tmp_path, mo
             "-out", str(cert), "-keyout", str(key),
         ), capture_output=True, check=True, timeout=20)
         receipt = recovery.backup(source, archive, cert)
+        with origin_engine.begin() as connection:
+            connection.exec_driver_sql("CREATE ROLE marketpilot_audit_fixture NOLOGIN")
+            connection.exec_driver_sql("GRANT SELECT, INSERT, UPDATE, DELETE ON public.security_audit_events "
+                                       "TO marketpilot_audit_fixture")
+            grant_pilot_audit_privileges(connection, runtime_role="marketpilot_audit_fixture")
+        with source.connect() as connection:
+            observer_setup = recovery.ROOT / "deploy" / "pilot" / "observer.sql"
+            connection.execute(observer_setup.read_text(encoding="utf-8"))
+            with connection.transaction():
+                connection.execute("SET LOCAL ROLE marketpilot_audit_fixture")
+                connection.execute("""
+                    INSERT INTO public.security_audit_events (id, action, outcome, occurred_at)
+                    VALUES (gen_random_uuid(), 'login', 'denied', clock_timestamp())
+                """)
+            for statement in ("SELECT id FROM public.security_audit_events", "DELETE FROM public.security_audit_events"):
+                with pytest.raises(InsufficientPrivilege), connection.transaction():
+                    connection.execute("SET LOCAL ROLE marketpilot_audit_fixture")
+                    connection.execute(statement)
+            with connection.transaction():
+                connection.execute("SET TRANSACTION READ ONLY")
+                connection.execute("SET LOCAL ROLE marketpilot_observer")
+                recovery.verify_identity(connection, source.__class__(
+                    source.database, source.port, "marketpilot_observer", source.system_id, source.passfile,
+                ))
+                metrics = summary(connection, receipt, source.system_id)
+                assert metrics["database"] == "ready"
+                assert {"mail_ambiguous", "generation_unresolved"} <= set(metrics["alerts"])
+                assert str(owner) not in str(metrics) and str(business_id) not in str(metrics)
+                assert any(event["actor_user_id"] == owner for event in read_audit(connection, 10))
+            with pytest.raises(InsufficientPrivilege), connection.transaction():
+                connection.execute("SET LOCAL ROLE marketpilot_observer")
+                connection.execute("SELECT ciphertext FROM public.account_mail_outbox")
         ciphertext = archive.read_bytes()
         assert sha256(ciphertext).hexdigest() == receipt["sha256"]
         assert b"Historical bakery campaign" not in ciphertext and old_link.encode() not in ciphertext
@@ -186,6 +220,10 @@ def test_encrypted_restoration_and_security_reconciliation(targets, tmp_path, mo
         assert recovered["unresolved_reservations"] == 1 and recovered["recovery_hold"]
         assert recovered["revoked_sessions"] == 1 and recovered["invalidated_links"] == 3
         assert recovered["disabled_users"] == 2 and recovered["held_mail"] == 2
+        with target.connect() as connection:
+            assert connection.execute("""
+                SELECT count(*) FROM public.security_audit_events WHERE action = 'restore_invalidation'
+            """).fetchone() == (1,)
         with target.connect() as connection, pytest.raises(ValueError, match="ledger counter"), connection.transaction():
             connection.execute("UPDATE public.generation_quota_state SET spent_microusd = 0")
             recovery.inventory(connection)

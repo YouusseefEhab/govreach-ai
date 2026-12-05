@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.config import AuthRateLimit
 from app.core.security import normalize_email
 from app.models import AuthRateLimitBucket as Bucket
-from app.services import auth
+from app.services import auth, security_audit
 
 
 class RateLimitUnavailable(Exception):
@@ -63,4 +63,5 @@ def enforce(db: Session, operation: str, peer: str | None, email: str, policy: A
     # Account work starts only after counters commit. Failed credentials still consume attempts.
     db.commit()
     if retry_after:
+        security_audit.record_denial(db, "auth_rate_limit")
         raise RateLimitExceeded(retry_after)

@@ -18,7 +18,7 @@ from app.api.dependencies.auth import (
 from app.core.config import AuthRateLimit, settings
 from app.core.mail_crypto import MailKeys, MailUnavailable, load_mail_keys
 from app.schemas.auth import AccountActionConfirmation, AccountEmailRequest, AccountRequestAccepted, AuthCapabilities, LoginRequest, SessionRead, UserRead
-from app.services import accounts, auth, rate_limit
+from app.services import accounts, auth, rate_limit, security_audit
 from app.services.account_mail import AccountPurpose
 from app.services.auth import AuthContext, InvalidCredentials, InvalidSession, refresh_session, revoke_session, start_session
 
@@ -108,6 +108,8 @@ def login(data: LoginRequest, db: DatabaseSession, response: Response, request: 
     try:
         token, session = start_session(db, data.email, data.password.get_secret_value())
     except InvalidCredentials:
+        db.rollback()
+        security_audit.record_denial(db, "login")
         raise HTTPException(401, "Invalid email or password.") from None
     response.set_cookie(SESSION_COOKIE_NAME, token, max_age=settings.auth_absolute_timeout_seconds, **_cookie_flags)
     return _session_response(session, session.idle_expires_at, session.absolute_expires_at)
@@ -182,7 +184,13 @@ def _confirm_link(
     data: AccountActionConfirmation, db: DatabaseSession, request: Request, purpose: AccountPurpose, policy: AuthRateLimit,
 ) -> Response:
     _limit(db, request, f"{purpose}:confirm", data.email, policy)
-    accounts.confirm_action(db, data.email, data.token.get_secret_value(), data.password.get_secret_value(), purpose)
+    try:
+        accounts.confirm_action(db, data.email, data.token.get_secret_value(), data.password.get_secret_value(), purpose)
+    except accounts.InvalidAccountToken:
+        db.rollback()
+        action = "recovery_confirmed" if purpose == "reset_password" else "verification_confirmed"
+        security_audit.record_denial(db, action)
+        raise
     return Response(status_code=204)
 
 

@@ -49,6 +49,7 @@ server {
     }
 
     location ~ ^/(api(?:/|$)|docs(?:/|$)|redoc(?:/|$)|openapi\.json$) { return 404; }
+    location = /ready { return 404; }
     location / {
         root /usr/share/nginx/html;
         try_files $uri $uri/ /index.html;

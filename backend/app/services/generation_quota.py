@@ -13,7 +13,7 @@ from app.core.config import settings
 from app.models import GenerationQuotaState as Quota, GenerationReservation as Reservation
 from app.providers.text import GenerationError, TextProvider
 from app.schemas.generation import OutputLanguage, TextPackage
-from app.services import auth
+from app.services import auth, security_audit
 from app.services.tenant import TenantContext
 
 
@@ -98,7 +98,12 @@ def reserve(db: Session, tenant: TenantContext, provider: TextProvider) -> UUID:
     except SQLAlchemyError:
         db.rollback()
         raise GenerationError(503, "Generation quota unavailable") from None
-    except (GenerationError, auth.InvalidSession):
+    except GenerationError as exc:
+        db.rollback()
+        if exc.status_code == 429:
+            security_audit.record_denial(db, "generation_quota", actor=tenant.user_id, business=tenant.business_id)
+        raise
+    except auth.InvalidSession:
         db.rollback()
         raise
 

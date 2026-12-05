@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.security import hash_password, normalize_email, password_needs_rehash, verify_password
 from app.models import AuthSession, User
+from app.services import security_audit
 
 
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -95,6 +96,7 @@ def start_session(db: Session, email: str, password: str) -> tuple[str, AuthCont
     db.add(session)
     db.flush()
     context = _context(session, user, token)
+    security_audit.append(db, "login", actor=user.id)
     db.commit()
     return token, context
 
@@ -184,6 +186,9 @@ def _write_live_session(db: Session, session: AuthContext, now: datetime, **valu
     updated = db.execute(statement).one_or_none()
     if updated is None:
         raise InvalidSession(SessionFailure.CHANGED)
+    if "revoked_at" in values:
+        security_audit.append(db, "logout", actor=session.user.id)
+        security_audit.append(db, "sessions_revoked", actor=session.user.id)
     db.commit()
     return as_utc(updated.idle_expires_at), as_utc(updated.absolute_expires_at)
 

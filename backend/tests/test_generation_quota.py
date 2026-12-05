@@ -424,9 +424,9 @@ def test_exhausted_spend_survives_downgrade_attempt(request, actors, security_en
     config, _ = request.getfixturevalue(
         "postgres_migration_db" if request.config.getoption("--postgres-integration") else "migration_db"
     )
-    with pytest.raises(RuntimeError, match="Generation quota downgrade requires an empty ledger"):
+    with pytest.raises(RuntimeError, match="Security audit downgrade would destroy retained evidence"):
         command.downgrade(config, "d7b43a09f3ce")
-    command.upgrade(config, "f42bc913a6e0")
+    command.upgrade(config, "head")
     assert generate(owner, cid).status_code == 429
     spent, rows = reserve_state(security_engine)
     assert spent == len(rows) == len(provider.calls) == 1

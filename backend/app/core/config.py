@@ -11,13 +11,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
 from app.core.mail_crypto import MailUnavailable, load_mail_keys
+from app.core.recovery_guard import PILOT_SCHEMA_REVISION
 from app.core.security import normalize_email, validate_mailbox
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 PILOT_DATABASE = "marketpilot_pilot"
 PILOT_ROLES = {"api": "marketpilot_runtime", "migrate": "marketpilot_migrator", "mail": "marketpilot_mail"}
-PILOT_SCHEMA_REVISION = "93ce5b102a7d"
 _PRIVATE_V4 = tuple(IPv4Network(block) for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 

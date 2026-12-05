@@ -19,6 +19,7 @@ from app.schemas.generation import (
     TextGenerationRequest,
 )
 from app.services import generation as generation_service
+from app.services import security_audit
 from app.services.auth import recheck_locked_session
 from app.services.tenant import require_role
 
@@ -103,6 +104,10 @@ def update_content(
         require_role(tenant, "owner")
     try:
         recheck_locked_session(db, tenant.user_id, tenant.session_id)
+        if data.review_status is not None:
+            action = {"approved": "content_approved", "rejected": "content_rejected",
+                      "draft": "content_returned_to_draft"}[data.review_status]
+            security_audit.append(db, action, actor=tenant.user_id, business=tenant.business_id)
         return contents.update_content(db, content, data)
     except SQLAlchemyError:
         raise HTTPException(503, "Content update could not be saved; check database availability") from None

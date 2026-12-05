@@ -78,4 +78,9 @@ def prune_batch(connection, limit: int) -> dict[str, int]:
             connection.execute("SET LOCAL lock_timeout = '1s'")
             connection.execute("SET LOCAL statement_timeout = '15s'")
             counts[operation] = connection.execute(statement, parameters).rowcount
+            if counts[operation]:
+                connection.execute("""
+                    INSERT INTO security_audit_events (id, action, outcome, occurred_at)
+                    VALUES (gen_random_uuid(), 'retention_changed', 'success', clock_timestamp())
+                """)
     return counts

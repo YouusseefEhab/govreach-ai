@@ -8,6 +8,7 @@
 !alembic/versions/93ce5b102a7d_add_account_mail_outbox.py
 !alembic/versions/a2159d38e4c6_add_auth_sessions.py
 !alembic/versions/b7f23e8d10a4_create_generated_contents_table.py
+!alembic/versions/b7e4c92af016_add_security_audit_events.py
 !alembic/versions/c1a6e9237f4b_add_campaign_marketing_columns.py
 !alembic/versions/d7b43a09f3ce_add_account_lifecycle.py
 !alembic/versions/e4d8cf106a72_add_tenant_schema.py
@@ -26,6 +27,7 @@
 !app/core/database.py
 !app/core/mail_crypto.py
 !app/core/pilot_ingress.py
+!app/core/readiness.py
 !app/core/recovery_guard.py
 !app/core/security.py
 !app/knowledge/traffic_safety.json
@@ -39,6 +41,7 @@
 !app/models/generated_content.py
 !app/models/generation_quota.py
 !app/models/membership.py
+!app/models/security_audit.py
 !app/models/user.py
 !app/pilot.py
 !app/providers/__init__.py
@@ -63,6 +66,7 @@
 !app/services/marketing_validation.py
 !app/services/provider_input.py
 !app/services/rate_limit.py
+!app/services/security_audit.py
 !app/services/tenant.py
 !app/services/traffic_sources.py
 !constraints.txt

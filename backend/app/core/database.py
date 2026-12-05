@@ -59,6 +59,12 @@ def verify_pilot_database(connection, *, process, require_head):
         "has_table_privilege('public.generation_reservations', 'DELETE,TRUNCATE')"
     )):
         raise RuntimeError("Pilot PostgreSQL runtime has unsafe privileges")
+    if process == "api" and not connection.scalar(text(
+        "SELECT has_table_privilege('public.security_audit_events', 'INSERT') AND "
+        "NOT has_table_privilege('public.security_audit_events', 'SELECT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') AND "
+        "NOT has_any_column_privilege('public.security_audit_events', 'SELECT,UPDATE,REFERENCES')"
+    )):
+        raise RuntimeError("Pilot PostgreSQL runtime audit privileges are invalid")
     if process == "mail" and connection.scalar(text("""
         SELECT has_database_privilege(current_database(), 'CREATE,TEMP')
             OR EXISTS (
@@ -89,3 +95,9 @@ def grant_pilot_mail_privileges(connection, *, runtime_role=PILOT_ROLES["api"], 
         GRANT UPDATE (status, attempts, next_attempt_at, claim_id, lease_expires_at, updated_at,
                       ambiguous_at, key_version, ciphertext) ON account_mail_outbox TO {mail}
     """))
+
+
+def grant_pilot_audit_privileges(connection, *, runtime_role=PILOT_ROLES["api"]):
+    runtime = connection.dialect.identifier_preparer.quote_identifier(runtime_role)
+    connection.execute(text(f"REVOKE ALL ON public.security_audit_events FROM PUBLIC, {runtime}"))
+    connection.execute(text(f"GRANT INSERT ON public.security_audit_events TO {runtime}"))

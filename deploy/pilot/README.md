@@ -6,6 +6,9 @@ been approved. The workstation setup still uses the root Compose file and its
 existing database. This stack has a separate project and a fresh PostgreSQL
 volume.
 
+Use the [release gates](RELEASE.md) to record the private-pilot decision and
+the [operations runbook](OPERATIONS.md) to configure private monitoring.
+
 ## Operator inputs
 
 Copy [pilot.env.example](pilot.env.example) to an operator-managed location
@@ -67,7 +70,7 @@ The dedicated database is `marketpilot_pilot`. PostgreSQL initializes the
 bootstrap role and three lower-privilege login roles on a fresh volume. The
 one-shot job verifies the database and role, serializes upgrades, applies
 Alembic, and checks the resulting revision. The API starts one worker and
-requires the reviewed schema revision (`93ce5b102a7d` for this template) and
+requires the reviewed schema revision (`b7e4c92af016` for this template) and
 the restricted runtime role. Compose explicitly invokes the pilot entry point
 so an older image without that module cannot start. Changing the password files alone will leave
 credentials on an existing volume unchanged. Rotate them in PostgreSQL using

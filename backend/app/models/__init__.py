@@ -6,9 +6,10 @@ from app.models.campaign import Campaign
 from app.models.generated_content import GeneratedContent
 from app.models.generation_quota import GenerationQuotaState, GenerationReservation
 from app.models.membership import Membership
+from app.models.security_audit import SecurityAuditEvent
 from app.models.user import User
 
 __all__ = [
     "AccountActionToken", "AccountMailJob", "AuthRateLimitBucket", "AuthSession", "Business", "Campaign", "GeneratedContent",
-    "GenerationQuotaState", "GenerationReservation", "Membership", "User",
+    "GenerationQuotaState", "GenerationReservation", "Membership", "SecurityAuditEvent", "User",
 ]
