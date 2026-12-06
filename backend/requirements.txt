@@ -1,13 +1,16 @@
 # Direct runtime dependencies, pinned to the tested environment.
 alembic==1.20.0
 argon2-cffi==25.1.0
+arabic-reshaper==3.1.0
 cryptography==50.0.2
 fastapi==0.143.0
 google-genai==2.30.1
 httpx==0.28.1
+Pillow==13.0.0
 psycopg[binary]==3.3.6
 pydantic==2.14.0
 pydantic-settings==2.15.0
+python-bidi==0.6.12
 python-dotenv==1.2.4
 SQLAlchemy==2.1.4
 uvicorn[standard]==0.54.0

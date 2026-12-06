@@ -34,7 +34,7 @@ def verify_readiness() -> None:
                 require_released_database(connection)
         inspector = inspect(connection)
         if any(not inspector.has_table(table) for table in (
-            "account_mail_outbox", "auth_rate_limit_buckets", "security_audit_events",
+            "account_mail_outbox", "auth_rate_limit_buckets", "security_audit_events", "creative_jobs",
         )):
             raise RuntimeError("Essential runtime storage is unavailable")
         if connection.scalar(text("SELECT id FROM generation_quota_state WHERE id = 1")) != 1:

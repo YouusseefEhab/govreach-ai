@@ -67,11 +67,10 @@ def test_tenant_migration_preserves_phase_one_campaigns_and_content(tenant_migra
         original_contents = connection.execute(contents).all()
         original_content_fks = inspect(connection).get_foreign_keys("generated_contents")
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "e4d8cf106a72")
     with engine.begin() as connection:
         migration = MigrationContext.configure(connection)
-        assert migration.get_current_revision() == ScriptDirectory.from_config(config).get_current_head()
-        assert compare_metadata(migration, Base.metadata) == []
+        assert migration.get_current_revision() == "e4d8cf106a72"
         assert list(connection.execute(campaigns).mappings()) == [
             {**row, "business_id": None} for row in original_campaigns
         ]

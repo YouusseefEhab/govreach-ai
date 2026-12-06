@@ -136,3 +136,29 @@ export interface Business {
 
 export type AccountRequest = 'register' | 'verification/request' | 'password-reset/request'
 export type AccountConfirmation = 'verification/confirm' | 'password-reset/confirm'
+export type CreativeLocale = 'en' | 'ar-EG'
+export type CreativeRatio = '1:1' | '9:16' | '16:9'
+export type CreativeState = 'queued' | 'running' | 'completed' | 'failed' | 'canceled' | 'ambiguous'
+export type CreativeDecision = 'approved' | 'rejected'
+export interface CreativePlan { id: string; revision: number; theme: 'blue' | 'amber' }
+export interface CreativeJobInput {
+  plan_id: string
+  locale: CreativeLocale
+  ratio: CreativeRatio
+  input_asset_id?: string
+}
+export interface CreativeJob extends Omit<CreativeJobInput, 'input_asset_id'> {
+  id: string
+  state: CreativeState
+  error_code: string | null
+}
+export interface CreativeAsset { id: string; kind: 'generated' | 'upload'; width: number; height: number }
+export interface CreativeVariant {
+  id: string
+  job_id: string
+  asset_id: string
+  review_status: CreativeDecision | 'draft'
+  review_version: number
+  locale: CreativeLocale
+  ratio: CreativeRatio
+}

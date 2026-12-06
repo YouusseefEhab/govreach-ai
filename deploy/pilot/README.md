@@ -70,7 +70,7 @@ The dedicated database is `marketpilot_pilot`. PostgreSQL initializes the
 bootstrap role and three lower-privilege login roles on a fresh volume. The
 one-shot job verifies the database and role, serializes upgrades, applies
 Alembic, and checks the resulting revision. The API starts one worker and
-requires the reviewed schema revision (`b7e4c92af016` for this template) and
+requires the reviewed schema revision (`e81b74ac290d` for this template) and
 the restricted runtime role. Compose explicitly invokes the pilot entry point
 so an older image without that module cannot start. Changing the password files alone will leave
 credentials on an existing volume unchanged. Rotate them in PostgreSQL using

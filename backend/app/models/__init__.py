@@ -8,6 +8,7 @@ from app.models.generation_quota import GenerationQuotaState, GenerationReservat
 from app.models.membership import Membership
 from app.models.security_audit import SecurityAuditEvent
 from app.models.user import User
+from app.models import creative
 
 __all__ = [
     "AccountActionToken", "AccountMailJob", "AuthRateLimitBucket", "AuthSession", "Business", "Campaign", "GeneratedContent",

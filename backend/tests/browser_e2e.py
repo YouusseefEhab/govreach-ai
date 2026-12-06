@@ -31,11 +31,13 @@ from app.core.database import get_db
 from app.core.config import settings
 from app.core.mail_crypto import MailKeys
 from app.core.security import hash_password
+from app.creative_storage import LocalAssetStore
 from app.main import app
 from app.models import AuthSession, Business, Campaign, Membership, User
 from app.providers.gemini import get_text_provider
 from app.providers.text import GenerationError
 from app.services.auth import resolve_session
+from app.services.creative import process_one as process_creative
 from app.services.mail_outbox import process_one
 from postgres_integration import TEST_DATABASE, TEST_URL_ENV, require_test_connection
 
@@ -91,6 +93,7 @@ def seed_browser_accounts(engine):
         isolated = Business(display_name="Private Workshop")
         for name, memberships in (
             ("owner", [(shared, "owner"), (alternate, "owner")]),
+            ("creative-owner", [(shared, "owner")]),
             ("editor", [(shared, "editor")]),
             ("viewer", [(shared, "viewer")]),
             ("other", [(isolated, "owner")]),
@@ -165,6 +168,11 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "auth_registration_enabled", False)
     monkeypatch.setattr(settings, "auth_pilot_emails", [])
     monkeypatch.setattr(settings, "auth_smtp", None)
+    creative_root = tmp_path / "creative-media"
+    creative_root.mkdir(mode=0o700)
+    monkeypatch.setattr(settings, "creative_storage_root", creative_root)
+    monkeypatch.setattr(settings, "creative_demo_enabled", True)
+    creative_store = LocalAssetStore(creative_root)
     # All browser contexts share the same loopback IP in this suite. The login
     # rate-limit scenario still exercises the production per-account threshold.
     monkeypatch.setattr(settings, "auth_login_limit", settings.auth_login_limit.model_copy(update={"per_ip": 100}))
@@ -221,6 +229,10 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
                         while process_one(engine, keys, mailbox):
                             pass
                         payload = [item for item in messages if item["email"] == req.query_params.get("email")]
+                    if path == "/__e2e/creative/step" and req.method == "POST":
+                        with engine.connect() as checked:
+                            require_test_connection(checked, schema)
+                        payload = {"processed": process_creative(engine, creative_store)}
                     if path == "/__e2e/revoke-membership" and req.method == "POST":
                         business_id = UUID((await req.json())["business_id"])
                         with Session(engine) as db, db.begin():

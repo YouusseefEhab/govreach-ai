@@ -1,0 +1,352 @@
+"""Opt-in, synthetic-only image workflow."""
+
+from datetime import datetime
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+
+from app.api.dependencies.auth import CurrentSession, DatabaseSession
+from app.api.dependencies.tenant import TENANT_ERRORS, EditableCampaign, PrivateRoute, ReadableCampaign, ReadTenant, WriteTenant
+from app.core.config import settings
+from app.creative_media import InvalidImage, synthetic_upload
+from app.creative_storage import MAX_BYTES, LocalAssetStore, StorageError
+from app.models.creative import assets, job_inputs, jobs, objects, plans, variants
+from app.repositories.campaign import get_campaign_for_update
+from app.services import auth, creative, security_audit
+from app.services.tenant import get_tenant, require_role
+
+
+def demo(db: DatabaseSession):
+    if not settings.creative_demo_enabled or settings.app_env != "development" or settings.auth_registration_enabled:
+        raise HTTPException(404, "Creative demo is unavailable")
+    try:
+        creative.guard(db)
+    except RuntimeError:
+        raise HTTPException(503, "Creative demo is unavailable") from None
+
+
+def get_store():
+    if settings.creative_storage_root is None:
+        raise HTTPException(503, "Creative storage unavailable")
+    try:
+        return LocalAssetStore(settings.creative_storage_root)
+    except StorageError:
+        raise HTTPException(503, "Creative storage unavailable") from None
+
+
+router = APIRouter(tags=["Creative demo"], route_class=PrivateRoute, dependencies=[Depends(demo)], responses=TENANT_ERRORS)
+campaign_url = "/campaigns/{campaign_id}"
+asset_url = "/businesses/{business_id}/creative-assets/{asset_id}"
+Store = Annotated[LocalAssetStore, Depends(get_store)]
+Idempotency = Annotated[UUID, Header(alias="Idempotency-Key")]
+Limit = Annotated[int, Query(ge=1, le=100)]
+
+
+class CreativeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class PlanCreate(CreativeRequest):
+    theme: Literal["blue", "amber"] = "blue"
+
+
+class ImageJobCreate(CreativeRequest):
+    plan_id: UUID
+    locale: Literal["en", "ar-EG"]
+    ratio: Literal["1:1", "9:16", "16:9"]
+    input_asset_id: UUID | None = None
+
+
+class Review(CreativeRequest):
+    decision: Literal["approved", "rejected"]
+    expected_version: int = Field(ge=0, le=2**31-2, strict=True)
+
+
+class PlanRead(BaseModel):
+    id: UUID
+    revision: int
+    theme: Literal["blue", "amber"]
+    created_at: datetime
+
+
+class JobRead(BaseModel):
+    id: UUID
+    plan_id: UUID
+    locale: Literal["en", "ar-EG"]
+    ratio: Literal["1:1", "9:16", "16:9"]
+    state: Literal["queued", "running", "completed", "failed", "canceled", "ambiguous"]
+    error_code: str | None
+    created_at: datetime
+    finished_at: datetime | None
+
+
+class AssetRead(BaseModel):
+    id: UUID
+    kind: Literal["upload", "generated"]
+    mime_type: Literal["image/png"]
+    width: int
+    height: int
+    created_at: datetime
+
+
+class ReviewRead(BaseModel):
+    id: UUID
+    job_id: UUID
+    asset_id: UUID
+    review_status: Literal["draft", "approved", "rejected"]
+    review_version: int
+    created_at: datetime
+
+
+class VariantRead(ReviewRead):
+    locale: Literal["en", "ar-EG"]
+    ratio: Literal["1:1", "9:16", "16:9"]
+
+
+def job_read(row):
+    return {key: row[key] for key in ("id", "plan_id", "locale", "ratio", "state", "error_code", "created_at", "finished_at")}
+
+
+def plan_read(row):
+    return {"id": row["id"], "revision": row["revision"], "theme": row["snapshot"]["theme"], "created_at": row["created_at"]}
+
+
+def asset_read(row):
+    return {key: row[key] for key in ("id", "kind", "mime_type", "width", "height", "created_at")}
+
+
+def variant_read(row):
+    keys = ("id", "job_id", "asset_id", "review_status", "review_version", "created_at", "locale", "ratio")
+    return {key: row[key] for key in keys if key in row}
+
+
+def marketing(campaign):
+    if campaign.campaign_type != "marketing":
+        raise HTTPException(404, "Creative demo is unavailable")
+
+
+def page(db, table, tenant, campaign, limit, skip):
+    marketing(campaign)
+    return db.execute(select(table).where(*creative.scoped(table, tenant.business_id, campaign.id))
+                      .order_by(table.c.created_at.desc(), table.c.id.desc()).offset(skip).limit(limit)).mappings()
+
+
+@router.post(campaign_url + "/creative-plans", status_code=201, response_model=PlanRead)
+def create_plan(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSession, data: PlanCreate):
+    marketing(campaign)
+    return plan_read(creative.make_plan(db, tenant, campaign, data))
+
+
+@router.get(campaign_url + "/creative-plans", response_model=list[PlanRead])
+def list_plans(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSession, limit: Limit = 30,
+               skip: Annotated[int, Query(ge=0, le=10000)] = 0):
+    return [plan_read(row) for row in page(db, plans, tenant, campaign, limit, skip)]
+
+
+@router.post(campaign_url + "/creative-jobs", status_code=202, response_model=JobRead)
+def create_job(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSession, data: ImageJobCreate, key: Idempotency):
+    marketing(campaign)
+    return job_read(creative.admit(db, tenant, campaign, data, key))
+
+
+@router.get(campaign_url + "/creative-jobs", response_model=list[JobRead])
+def list_jobs(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSession, limit: Limit = 30,
+              skip: Annotated[int, Query(ge=0, le=10000)] = 0):
+    return [job_read(row) for row in page(db, jobs, tenant, campaign, limit, skip)]
+
+
+@router.get(campaign_url + "/creative-jobs/{job_id}", response_model=JobRead)
+def get_job(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSession, job_id: UUID):
+    marketing(campaign)
+    return job_read(creative.row(db, jobs, tenant.business_id, campaign.id, job_id))
+
+
+@router.post(campaign_url + "/creative-jobs/{job_id}/cancel", response_model=JobRead)
+def cancel_job(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSession, job_id: UUID):
+    marketing(campaign)
+    record = creative.row(db, jobs, tenant.business_id, campaign.id, job_id, lock=True)
+    auth.recheck_locked_session(db, tenant.user_id, tenant.session_id)
+    if record["state"] in creative.TERMINAL or record["cancel_at"] is not None:
+        return job_read(record)
+    now = creative.clock(db)
+    if record["state"] == "queued":
+        creative.end(db, job_id, "canceled", now)
+    db.execute(jobs.update().where(jobs.c.id == job_id).values(cancel_at=now))
+    security_audit.append(db, "creative_job_canceled", actor=tenant.user_id, business=tenant.business_id)
+    saved = creative.row(db, jobs, tenant.business_id, campaign.id, job_id)
+    db.commit()
+    return job_read(saved)
+
+
+@router.post(campaign_url + "/creative-jobs/{job_id}/retry", status_code=202, response_model=JobRead)
+def retry_job(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSession, job_id: UUID, key: Idempotency):
+    marketing(campaign)
+    previous = creative.row(db, jobs, tenant.business_id, campaign.id, job_id, lock=True)
+    if previous["state"] not in ("failed", "canceled"):
+        raise HTTPException(409, "Creative job cannot be retried")
+    source = db.scalar(select(job_inputs.c.asset_id).where(job_inputs.c.job_id == job_id))
+    data = ImageJobCreate(plan_id=previous["plan_id"], locale=previous["locale"], ratio=previous["ratio"], input_asset_id=source)
+    return job_read(creative.admit(db, tenant, campaign, data, key, retry_of=job_id))
+
+
+@router.post(campaign_url + "/creative-uploads", status_code=201, response_model=AssetRead, openapi_extra={
+    "requestBody": {"required": True, "content": {
+        mime: {"schema": {"type": "string", "format": "binary"}} for mime in ("image/png", "image/jpeg")
+    }},
+})
+async def upload(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSession, store: Store, request: Request):
+    marketing(campaign)
+    campaign_id = campaign.id
+    db.rollback()  # No locks or transaction remain open while receiving the request body.
+    mime = request.headers.get("content-type", "")
+    if mime not in ("image/png", "image/jpeg"):
+        raise HTTPException(415, "Only synthetic PNG and JPEG fixtures are supported")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(chunk) > MAX_BYTES - len(body):
+            raise HTTPException(413, "Creative upload is too large")
+        body.extend(chunk)
+    try:
+        canonical, width, height = synthetic_upload(bytes(body), mime)
+    except InvalidImage:
+        security_audit.record_denial(db, "creative_rejected", actor=tenant.user_id, business=tenant.business_id)
+        raise HTTPException(422, "Use a supported synthetic demo fixture") from None
+    checked = get_tenant(db, tenant.business_id, tenant.user_id, tenant.session_id, for_write=True)
+    current = get_campaign_for_update(db, tenant.business_id, campaign_id)
+    if current is None:
+        raise HTTPException(404, "Creative resource not found")
+    marketing(current)
+    require_role(checked, "editor")
+    creative.gate(db)
+    creative._check_storage_capacity(db, tenant.business_id)
+    auth.recheck_locked_session(db, tenant.user_id, tenant.session_id)
+    object_id = uuid4()
+    now = creative.clock(db)
+    scope = {"business_id": tenant.business_id, "campaign_id": campaign_id}
+    # Commit the staging record before writing even these small, allowlisted fixtures.
+    db.execute(objects.insert().values(**scope, id=object_id, state="staged", created_at=now))
+    db.commit()
+    try:
+        creative.guard(db)
+        current_tenant = get_tenant(db, tenant.business_id, tenant.user_id, tenant.session_id, for_write=True)
+        require_role(current_tenant, "editor")
+        if get_campaign_for_update(db, tenant.business_id, campaign_id) is None:
+            raise HTTPException(404, "Creative resource not found")
+        stored = creative.row(db, objects, tenant.business_id, campaign_id, object_id, lock=True)
+        auth.recheck_locked_session(db, tenant.user_id, tenant.session_id)
+        if stored["state"] != "staged":
+            raise HTTPException(409, "Creative upload is no longer active")
+        # Exact allowlisted fixtures normalize to small files. Hold the row only during publication.
+        digest, size = store.put(object_id, canonical)
+        db.execute(objects.update().where(objects.c.id == object_id).values(state="sealed", digest=digest, size=size))
+        result = db.execute(assets.insert().values(
+            **scope, id=uuid4(), object_id=object_id, kind="upload", mime_type="image/png",
+            width=width, height=height, created_at=now,
+        ).returning(assets)).mappings().one()
+        db.commit()
+        return asset_read(result)
+    except StorageError:
+        raise HTTPException(503, "Creative storage unavailable") from None
+
+
+@router.get(campaign_url + "/creative-assets", response_model=list[AssetRead])
+def list_assets(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSession, limit: Limit = 30,
+                skip: Annotated[int, Query(ge=0, le=10000)] = 0):
+    marketing(campaign)
+    found = db.execute(select(assets).join(objects, objects.c.id == assets.c.object_id).where(
+        *creative.scoped(assets, tenant.business_id, campaign.id), assets.c.deleted_at.is_(None),
+        objects.c.state == "sealed",
+    ).order_by(assets.c.created_at.desc(), assets.c.id.desc()).offset(skip).limit(limit)).mappings()
+    return [asset_read(item) for item in found]
+
+
+@router.get(campaign_url + "/creative-variants", response_model=list[VariantRead])
+def list_variants(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSession, limit: Limit = 30,
+                  skip: Annotated[int, Query(ge=0, le=10000)] = 0):
+    marketing(campaign)
+    found = db.execute(select(variants, jobs.c.locale, jobs.c.ratio).join(jobs, jobs.c.id == variants.c.job_id).where(
+        *creative.scoped(variants, tenant.business_id, campaign.id),
+    ).order_by(variants.c.created_at.desc(), variants.c.id.desc()).offset(skip).limit(limit)).mappings()
+    return [variant_read(item) for item in found]
+
+
+@router.patch(campaign_url + "/creative-variants/{variant_id}/review", response_model=ReviewRead)
+def review_variant(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSession, variant_id: UUID, data: Review, store: Store):
+    marketing(campaign)
+    require_role(tenant, "owner")
+    record = creative.row(db, variants, tenant.business_id, campaign.id, variant_id, lock=True)
+    if record["review_version"] != data.expected_version:
+        raise HTTPException(409, "Creative review changed")
+    asset = creative.row(db, assets, tenant.business_id, campaign.id, record["asset_id"])
+    stored = creative.row(db, objects, tenant.business_id, campaign.id, asset["object_id"])
+    if asset["deleted_at"] is not None or stored["state"] != "sealed":
+        raise HTTPException(409, "Creative asset unavailable")
+    try:
+        store.read(stored["id"], stored["digest"], stored["size"])
+    except StorageError:
+        raise HTTPException(409, "Creative asset unavailable") from None
+    auth.recheck_locked_session(db, tenant.user_id, tenant.session_id)
+    result = db.execute(variants.update().where(variants.c.id == variant_id).values(
+        review_status=data.decision, review_version=record["review_version"]+1,
+        reviewed_by=tenant.user_id, reviewed_at=creative.clock(db),
+    ).returning(variants)).mappings().one()
+    security_audit.append(db, "creative_" + data.decision, actor=tenant.user_id, business=tenant.business_id)
+    db.commit()
+    return variant_read(result)
+
+
+@router.delete(campaign_url + "/creative-assets/{asset_id}", status_code=204)
+def delete_asset(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSession, asset_id: UUID):
+    marketing(campaign)
+    require_role(tenant, "owner")
+    asset = creative.row(db, assets, tenant.business_id, campaign.id, asset_id, lock=True)
+    if (db.scalar(select(variants.c.id).where(variants.c.asset_id == asset_id).limit(1))
+            or db.scalar(select(job_inputs.c.job_id).where(job_inputs.c.asset_id == asset_id).limit(1))):
+        raise HTTPException(409, "Creative asset is referenced")
+    auth.recheck_locked_session(db, tenant.user_id, tenant.session_id)
+    if asset["deleted_at"] is None:
+        now = creative.clock(db)
+        db.execute(assets.update().where(assets.c.id == asset_id).values(deleted_at=now))
+        db.execute(objects.update().where(objects.c.id == asset["object_id"]).values(state="delete_pending", delete_after=now))
+        security_audit.append(db, "creative_asset_deleted", actor=tenant.user_id, business=tenant.business_id)
+        db.commit()
+    return Response(status_code=204)
+
+
+def media(business_id, asset_id, session, db, store, *, head=False, download=False):
+    get_tenant(db, business_id, session.user.id, session.session_id)
+    record = db.execute(select(objects.c.id, objects.c.digest, objects.c.size).join(
+        assets, (assets.c.object_id == objects.c.id) & (assets.c.business_id == objects.c.business_id)
+        & (assets.c.campaign_id == objects.c.campaign_id),
+    ).where(assets.c.id == asset_id, assets.c.business_id == business_id, assets.c.deleted_at.is_(None),
+            objects.c.state == "sealed")).one_or_none()
+    db.rollback()
+    if record is None:
+        raise HTTPException(404, "Creative asset unavailable")
+    try:
+        data = store.read(record.id, record.digest, record.size)
+    except StorageError:
+        raise HTTPException(404, "Creative asset unavailable") from None
+    headers = {"Content-Length": str(record.size), "X-Content-Type-Options": "nosniff",
+               "Cross-Origin-Resource-Policy": "same-origin", "Cache-Control": "no-store"}
+    if download:
+        headers["Content-Disposition"] = 'attachment; filename="marketpilot-demo.png"'
+    return Response(b"" if head else data, media_type="image/png", headers=headers)
+
+
+@router.get(asset_url + "/media", response_class=Response, responses={200: {"content": {"image/png": {}}}})
+def preview_asset(business_id: UUID, asset_id: UUID, session: CurrentSession, db: DatabaseSession, store: Store):
+    return media(business_id, asset_id, session, db, store)
+
+
+@router.head(asset_url + "/media", response_class=Response)
+def head_asset(business_id: UUID, asset_id: UUID, session: CurrentSession, db: DatabaseSession, store: Store):
+    return media(business_id, asset_id, session, db, store, head=True)
+
+
+@router.get(asset_url + "/download", response_class=Response, responses={200: {"content": {"image/png": {}}}})
+def download_asset(business_id: UUID, asset_id: UUID, session: CurrentSession, db: DatabaseSession, store: Store):
+    return media(business_id, asset_id, session, db, store, download=True)

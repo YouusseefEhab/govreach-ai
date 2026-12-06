@@ -56,7 +56,10 @@ def verify_pilot_database(connection, *, process, require_head):
         "SELECT has_database_privilege(current_database(), 'CREATE,TEMP') OR "
         "has_table_privilege('public.alembic_version', 'INSERT,UPDATE,DELETE,TRUNCATE') OR "
         "has_table_privilege('public.generation_quota_state', 'DELETE,TRUNCATE') OR "
-        "has_table_privilege('public.generation_reservations', 'DELETE,TRUNCATE')"
+        "has_table_privilege('public.generation_reservations', 'DELETE,TRUNCATE') OR "
+        "has_table_privilege('public.creative_quota_state', 'DELETE,TRUNCATE') OR "
+        "has_table_privilege('public.creative_reservations', 'DELETE,TRUNCATE') OR "
+        "has_table_privilege('public.creative_objects', 'DELETE,TRUNCATE')"
     )):
         raise RuntimeError("Pilot PostgreSQL runtime has unsafe privileges")
     if process == "api" and not connection.scalar(text(

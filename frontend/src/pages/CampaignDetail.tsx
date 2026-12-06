@@ -5,6 +5,7 @@ import { useLanguage } from '../hooks/useLanguage'
 import { useTenant } from '../hooks/useBusiness'
 import { ApiError } from '../services/api'
 import ApiNotice from '../components/ApiNotice'
+import CreativeWorkspace from '../components/CreativeWorkspace'
 import StatusBadge from '../components/StatusBadge'
 import ContentPackage from '../components/ContentPackage'
 import CampaignForm from '../components/CampaignForm'
@@ -130,6 +131,7 @@ export default function CampaignDetail() {
 
   const [audience, setAudience] = useState('')
   const [tone, setTone] = useState<GenerationTone>('informative')
+  const [creativeCampaign, setCreativeCampaign] = useState<number | null>(null)
 
   const gen = useMutation({
     mutationFn: () => api.generateText(id, { audience: audience.trim(), tone }),
@@ -220,6 +222,17 @@ export default function CampaignDetail() {
         </div>
       </div>
 
+      {campaign.campaign_type === 'marketing' && (
+        <nav className="row" aria-label={t('creative.sections')}>
+          <button type="button" className="btn btn-ghost" aria-pressed={creativeCampaign !== campaign.id}
+            onClick={() => setCreativeCampaign(null)}>{t('creative.text')}</button>
+          <button type="button" className="btn btn-ghost" aria-pressed={creativeCampaign === campaign.id}
+            onClick={() => setCreativeCampaign(campaign.id)}>{t('creative.title')}</button>
+        </nav>
+      )}
+      {campaign.campaign_type === 'marketing' && creativeCampaign === campaign.id ? (
+        <CreativeWorkspace key={campaign.id} campaign={campaign} />
+      ) : <>
       {/* Generate form */}
       {canEdit && (campaign.campaign_type === 'marketing' ? (
         <MarketingGeneration key={campaign.id} campaign={campaign} />
@@ -315,6 +328,7 @@ export default function CampaignDetail() {
           )}
         </>
       )}
+      </>}
     </div>
   )
 }

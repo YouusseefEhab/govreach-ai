@@ -28,10 +28,13 @@ from app.core.database import Base, get_db, grant_pilot_audit_privileges
 from app.core.mail_crypto import MailKeys
 from app.core.recovery_guard import HOLD_QUERY, require_released_database
 from app.core.security import hash_password
+from app.creative_storage import LocalAssetStore, StorageError
 from app.main import app
 from app.models import AccountMailJob, Business, Campaign, GenerationQuotaState, GenerationReservation, Membership, User
+from app.models.creative import objects
 from app.services import auth, mail_outbox
 from scripts import pilot_recovery as recovery
+from scripts.creative_manifest import build_manifest, verify_manifest
 from scripts.diagnostic_auth import DIAGNOSTIC_ORIGIN, seed_user, sign_in
 from scripts.pilot_monitor import read_audit, summary
 
@@ -155,6 +158,20 @@ def test_encrypted_restoration_and_security_reconciliation(targets, tmp_path, mo
             ))
             db.get(GenerationQuotaState, 1).spent_microusd += 11
 
+        media_root = tmp_path / "synthetic-source-media"
+        media_root.mkdir(mode=0o700)
+        source_media = LocalAssetStore(media_root)
+        blob_id = uuid4()
+        fixture = recovery.ROOT / "backend" / "app" / "creative_fixtures" / "demo.png"
+        media_digest, media_size = source_media.put(blob_id, fixture.read_bytes())
+        rows = [(blob_id, media_digest, media_size)]
+        manifest = build_manifest(rows, source_media)
+        with origin_engine.begin() as connection:
+            connection.execute(objects.insert().values(
+                id=blob_id, business_id=business_id, campaign_id=campaign_id, state="sealed",
+                digest=media_digest, size=media_size, created_at=auth.utc_now(),
+            ))
+
         cert, key, archive = (tmp_path / name for name in ("fixture.crt", "fixture.key", "pilot.cms.backup"))
         subprocess.run(recovery.openssl_command(
             "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=synthetic-recovery-drill",
@@ -220,6 +237,15 @@ def test_encrypted_restoration_and_security_reconciliation(targets, tmp_path, mo
         assert recovered["unresolved_reservations"] == 1 and recovered["recovery_hold"]
         assert recovered["revoked_sessions"] == 1 and recovered["invalidated_links"] == 3
         assert recovered["disabled_users"] == 2 and recovered["held_mail"] == 2
+        with restored_engine.connect() as connection:
+            assert connection.execute(select(objects.c.state).where(objects.c.id == blob_id)).scalar_one() == "unverified"
+        target_media_root = tmp_path / "synthetic-restored-media"
+        target_media_root.mkdir(mode=0o700)
+        target_media = LocalAssetStore(target_media_root)
+        with pytest.raises(StorageError):
+            verify_manifest(rows, target_media, manifest)
+        target_media.put(blob_id, source_media.read(blob_id, media_digest, media_size))
+        verify_manifest(rows, target_media, manifest)
         with target.connect() as connection:
             assert connection.execute("""
                 SELECT count(*) FROM public.security_audit_events WHERE action = 'restore_invalidation'

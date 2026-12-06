@@ -67,6 +67,17 @@ class GeminiCostBound(BaseModel):
     fixed_microusd_per_call: int = Field(ge=0, le=10**12, strict=True)
 
 
+class CreativeLimits(BaseModel):
+    model_config = SettingsConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    user_daily: int = Field(default=10, ge=1, le=500, strict=True)
+    business_daily: int = Field(default=30, ge=1, le=500, strict=True)
+    global_daily: int = Field(default=80, ge=1, le=500, strict=True)
+    user_active: int = Field(default=1, ge=1, le=10, strict=True)
+    business_active: int = Field(default=2, ge=1, le=10, strict=True)
+    global_active: int = Field(default=4, ge=1, le=10, strict=True)
+
+
 class Settings(BaseSettings):
     app_name: str = "MarketPilot AI"
     app_env: Literal["development", "pilot"] = "development"
@@ -93,6 +104,9 @@ class Settings(BaseSettings):
     auth_verification_limit: AuthRateLimit = AuthRateLimit(per_ip=20, per_account=5)
     auth_recovery_limit: AuthRateLimit = AuthRateLimit(per_ip=20, per_account=5)
     generation_limits: GenerationLimits = GenerationLimits()
+    creative_demo_enabled: bool = False
+    creative_storage_root: Path | None = None
+    creative_limits: CreativeLimits = CreativeLimits()
     gemini_api_key: SecretStr = SecretStr("")
     gemini_model: str = Field(default="gemini-3.5-flash-lite", min_length=1)
     gemini_timeout_seconds: float = Field(default=90, gt=0, le=120)

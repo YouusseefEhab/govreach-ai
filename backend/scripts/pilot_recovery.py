@@ -29,6 +29,8 @@ TABLES = (
     "alembic_version", "users", "businesses", "memberships", "campaigns", "generated_contents",
     "auth_sessions", "account_action_tokens", "account_mail_outbox", "auth_rate_limit_buckets",
     "generation_quota_state", "generation_reservations", "security_audit_events",
+    "creative_plans", "creative_objects", "creative_assets", "creative_jobs", "creative_job_inputs",
+    "creative_variants", "creative_quota_state", "creative_reservations",
 )
 FOREIGN_KEYS = {
     ("memberships", "business_id", "businesses", "id", "r"),
@@ -272,6 +274,14 @@ def invalidate_credentials(connection) -> dict[str, int]:
         connection.execute("""
             INSERT INTO public.security_audit_events (id, action, outcome, occurred_at)
             VALUES (gen_random_uuid(), 'restore_invalidation', 'success', clock_timestamp())
+        """)
+        # PostgreSQL archives contain the catalog rather than the private volume.
+        connection.execute("UPDATE public.creative_objects SET state = 'unverified' WHERE state = 'sealed'")
+        connection.execute("""
+            UPDATE public.creative_jobs SET
+                state = CASE WHEN state = 'running' AND attempt > 0 THEN 'ambiguous' ELSE 'canceled' END,
+                finished_at = clock_timestamp(), fence = NULL, lease_until = NULL
+            WHERE state IN ('queued', 'running')
         """)
     return {"revoked_sessions": revoked, "invalidated_links": consumed, "disabled_users": disabled, "held_mail": held_mail}
 

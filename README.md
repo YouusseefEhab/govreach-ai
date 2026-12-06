@@ -549,7 +549,7 @@ servers stopped. Replace its pytest invocation with:
 ```
 
 The smoke parses a copy of the root template, migrates a new PostgreSQL schema
-to `b7e4c92af016`, and starts temporary FastAPI and Vite listeners on ports
+to `e81b74ac290d`, and starts temporary FastAPI and Vite listeners on ports
 8444 and 8443. It checks TLS trust through the real proxy, the health endpoint,
 closed registration, authenticated business and campaign creation, and fake
 bilingual generation. It refuses occupied ports and confirms a per-run marker

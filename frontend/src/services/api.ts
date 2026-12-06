@@ -1,6 +1,7 @@
 import type {
   AccountConfirmation, AccountRequest, Business, Campaign, CampaignCreate, CampaignUpdate,
   ContentUpdate, GeneratedContent, SavedTextGeneration, Session, TextGenerationRequest,
+  CreativeAsset, CreativeDecision, CreativeJob, CreativeJobInput, CreativePlan, CreativeVariant,
 } from '../types/api'
 
 const v1 = '/api/v1'
@@ -125,6 +126,30 @@ export function sessionApi(access: SessionAccess) {
           scoped<GeneratedContent[]>(`/campaigns/${id}/contents?skip=${skip}&limit=${limit}`, { signal }),
         updateContent: (id: number, data: ContentUpdate) =>
           scoped<GeneratedContent>(`/contents/${id}`, json('PATCH', data)),
+        creative(id: number) {
+          const base = `/campaigns/${id}/creative`
+          return {
+            plans: (signal?: AbortSignal) => scoped<CreativePlan[]>(`${base}-plans`, { signal }),
+            jobs: (signal?: AbortSignal) => scoped<CreativeJob[]>(`${base}-jobs`, { signal }),
+            assets: (signal?: AbortSignal) => scoped<CreativeAsset[]>(`${base}-assets`, { signal }),
+            variants: (signal?: AbortSignal) => scoped<CreativeVariant[]>(`${base}-variants`, { signal }),
+            plan: (theme: CreativePlan['theme'], signal: AbortSignal) =>
+              scoped<CreativePlan>(`${base}-plans`, { ...json('POST', { theme }), signal }),
+            queue: (data: CreativeJobInput, key: string, signal: AbortSignal) =>
+              scoped<CreativeJob>(`${base}-jobs`, { ...json('POST', data, { 'Idempotency-Key': key }), signal }),
+            cancel: (job: string, signal: AbortSignal) =>
+              scoped<CreativeJob>(`${base}-jobs/${job}/cancel`, { method: 'POST', signal }),
+            retry: (job: string, key: string, signal: AbortSignal) =>
+              scoped<CreativeJob>(`${base}-jobs/${job}/retry`, { method: 'POST', signal, headers: { 'Idempotency-Key': key } }),
+            upload: (file: File, signal: AbortSignal) =>
+              scoped<CreativeAsset>(`${base}-uploads`, { method: 'POST', headers: { 'Content-Type': file.type }, body: file, signal }),
+            review: (variant: CreativeVariant, decision: CreativeDecision, signal: AbortSignal) =>
+              scoped<Pick<CreativeVariant, 'id' | 'review_status' | 'review_version'>>(`${base}-variants/${variant.id}/review`, {
+                ...json('PATCH', { decision, expected_version: variant.review_version }), signal,
+              }),
+            preview: (asset: string) => `${v1}/businesses/${encodeURIComponent(businessId)}/creative-assets/${encodeURIComponent(asset)}/media`,
+          }
+        },
       }
     },
   }

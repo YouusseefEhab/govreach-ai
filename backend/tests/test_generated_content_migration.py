@@ -77,12 +77,9 @@ def test_marketing_migration_preserves_legacy_data_and_cascade(migration_db):
         previous_campaigns = connection.execute(legacy_campaigns).all()
         previous_contents = connection.execute(generated_contents).all()
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "c1a6e9237f4b")
     with engine.begin() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == (
-            ScriptDirectory.from_config(config).get_current_head()
-        )
-        assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == "c1a6e9237f4b"
         assert connection.execute(legacy_campaigns).all() == previous_campaigns
         assert connection.execute(generated_contents).all() == previous_contents
         assert connection.execute(marketing_fields).all() == [(None,) * 8] * 2

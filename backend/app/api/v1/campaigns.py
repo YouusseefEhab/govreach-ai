@@ -14,6 +14,7 @@ from app.repositories import campaign as campaigns
 from app.repositories import generated_content as contents
 from app.schemas.campaign import CampaignCreateRequest, CampaignReadResponse, CampaignUpdateRequest
 from app.services import campaign as campaign_service
+from app.services import creative
 from app.services.auth import recheck_locked_session
 from app.services.tenant import BusinessNotFound
 
@@ -71,6 +72,7 @@ def update_campaign(
 @router.delete("/{campaign_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_campaign(campaign: DeletableCampaign, tenant: WriteTenant, db: DatabaseSession):
     contents.lock_campaign_contents(db, tenant.business_id, campaign.id)
+    creative.retire_campaign(db, tenant, campaign.id)
     recheck_locked_session(db, tenant.user_id, tenant.session_id)
     campaigns.delete_campaign(db, campaign)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { fileURLToPath } from 'node:url'
 
 const campaignsPath = '/api/v1/campaigns'
 const generationPath = /\/api\/v1\/campaigns\/\d+\/generate-text$/
@@ -119,6 +120,34 @@ async function savedHistory(page) {
   expect(response.ok()).toBe(true)
   return response.json()
 }
+
+test('creative fixture, worker-rendered Arabic draft, and owner review stay private', async ({ page, request }) => {
+  await signIn(page, 'creative-owner')
+  await selectBusiness(page)
+  await createCampaign(page, 'Synthetic creative browser fixture')
+  await button(page, 'Creative').click()
+  await button(page, 'Save creative plan').click()
+  await expect(page.getByLabel('Plan revision')).toHaveValue(/^[0-9a-f-]{36}$/)
+  await page.getByLabel('Upload demo fixture').setInputFiles(fileURLToPath(
+    new URL('../../backend/app/creative_fixtures/demo.png', import.meta.url),
+  ))
+  await expect(page.getByLabel('Reference image')).toHaveValue(/^[0-9a-f-]{36}$/)
+  await page.getByLabel('Language', { exact: true }).selectOption('ar-EG')
+  await page.getByLabel('Aspect ratio').selectOption('9:16')
+  await button(page, 'Queue image').click()
+  await expect(page.getByText('Queued', { exact: false })).toBeVisible()
+  const worked = await request.post('/__e2e/creative/step', { headers: { 'X-MarketPilot-E2E': token } })
+  expect(await worked.json()).toEqual({ processed: true })
+  const preview = page.getByRole('img', { name: 'Synthetic promotional image preview' })
+  await expect(preview).toBeVisible({ timeout: 14_000 })
+  await expect.poll(() => preview.evaluate((image) => image.naturalHeight)).toBe(960)
+  const media = await preview.getAttribute('src')
+  await button(page, 'Approve').click()
+  await expect(page.getByText('Approved', { exact: false })).toBeVisible()
+  expect((await request.get(media)).status()).toBe(401)
+  await signOut(page)
+  await expect(preview).toHaveCount(0)
+})
 
 test('marketing CRUD, bilingual generation, review and history persist across reload', async ({ page }) => {
   await signIn(page)

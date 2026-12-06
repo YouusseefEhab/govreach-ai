@@ -12,6 +12,7 @@
 !alembic/versions/c1a6e9237f4b_add_campaign_marketing_columns.py
 !alembic/versions/d7b43a09f3ce_add_account_lifecycle.py
 !alembic/versions/e4d8cf106a72_add_tenant_schema.py
+!alembic/versions/e81b74ac290d_add_creative_catalog.py
 !alembic/versions/f42bc913a6e0_add_generation_quota.py
 !app/__init__.py
 !app/api/__init__.py
@@ -21,6 +22,7 @@
 !app/api/v1/auth.py
 !app/api/v1/businesses.py
 !app/api/v1/campaigns.py
+!app/api/v1/creative.py
 !app/api/v1/generation.py
 !app/core/__init__.py
 !app/core/config.py
@@ -30,6 +32,8 @@
 !app/core/readiness.py
 !app/core/recovery_guard.py
 !app/core/security.py
+!app/creative_media.py
+!app/creative_storage.py
 !app/knowledge/traffic_safety.json
 !app/mail_worker.py
 !app/main.py
@@ -38,6 +42,7 @@
 !app/models/auth_session.py
 !app/models/business.py
 !app/models/campaign.py
+!app/models/creative.py
 !app/models/generated_content.py
 !app/models/generation_quota.py
 !app/models/membership.py
@@ -60,6 +65,7 @@
 !app/services/accounts.py
 !app/services/auth.py
 !app/services/campaign.py
+!app/services/creative.py
 !app/services/generation.py
 !app/services/generation_quota.py
 !app/services/mail_outbox.py

@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.api.v1.auth import router as auth_router
 from app.api.v1.businesses import router as businesses_router
 from app.api.v1.campaigns import router as campaigns_router
+from app.api.v1.creative import router as creative_router
 from app.api.v1.generation import router as generation_router
 from app.core.config import settings
 from app.core.database import engine, verify_pilot_database
@@ -58,6 +59,7 @@ def create_app():
     application.include_router(generation_router, prefix="/api/v1")
     application.include_router(auth_router, prefix="/api/v1")
     application.include_router(businesses_router, prefix="/api/v1")
+    application.include_router(creative_router, prefix="/api/v1")
     application.add_api_route("/", root)
     application.add_api_route("/health", health)
     application.add_api_route(

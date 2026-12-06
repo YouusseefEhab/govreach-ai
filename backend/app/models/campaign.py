@@ -12,7 +12,10 @@ from app.models.business import Business
 
 class Campaign(Base):
     __tablename__ = "campaigns"
-    __table_args__ = (Index("ix_campaigns_business_created_at_id", "business_id", "created_at", "id"),)
+    __table_args__ = (
+        Index("ix_campaigns_business_created_at_id", "business_id", "created_at", "id"),
+        Index("ux_campaigns_business_id", "business_id", "id", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(
         Integer,

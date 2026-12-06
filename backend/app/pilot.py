@@ -44,6 +44,10 @@ def main():
             connection.execute(text(
                 "REVOKE DELETE ON public.generation_quota_state, public.generation_reservations FROM marketpilot_runtime"
             ))
+            connection.execute(text(
+                "REVOKE DELETE ON public.creative_quota_state, public.creative_reservations, public.creative_objects "
+                "FROM marketpilot_runtime"
+            ))
             grant_pilot_mail_privileges(connection)
             grant_pilot_audit_privileges(connection)
             verify_pilot_database(connection, process="migrate", require_head=True)

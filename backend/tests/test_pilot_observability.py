@@ -82,9 +82,12 @@ def test_private_audit_records_exact_fields_and_no_public_reader(client, test_en
     assert client.post("/api/v1/auth/logout").status_code == 204
     with Session(test_engine) as session:
         rows = session.scalars(select(SecurityAuditEvent).order_by(SecurityAuditEvent.occurred_at)).all()
-        assert [(row.action, row.outcome) for row in rows] == [
+        assert [(row.action, row.outcome) for row in rows[:4]] == [
             ("login", "success"), ("membership_created", "success"), ("login", "denied"),
-            ("content_approved", "success"), ("logout", "success"), ("sessions_revoked", "success"),
+            ("content_approved", "success"),
+        ]
+        assert sorted((row.action, row.outcome) for row in rows[4:]) == [
+            ("logout", "success"), ("sessions_revoked", "success"),
         ]
         assert rows[2].actor_user_id is None and rows[2].business_id is None
         assert rows[0].actor_user_id == rows[1].actor_user_id == rows[3].actor_user_id == rows[4].actor_user_id

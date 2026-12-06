@@ -692,3 +692,17 @@ button {
   width: auto;
   max-width: 100%;
 }
+.creative .row {
+  flex-wrap: wrap;
+}
+
+.creative__variant {
+  padding: 1rem;
+}
+
+.creative__variant img {
+  display: block;
+  max-inline-size: 100%;
+  max-block-size: 26rem;
+  object-fit: contain;
+}
