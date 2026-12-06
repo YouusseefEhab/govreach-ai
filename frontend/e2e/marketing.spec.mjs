@@ -122,31 +122,154 @@ async function savedHistory(page) {
 }
 
 test('creative fixture, worker-rendered Arabic draft, and owner review stay private', async ({ page, request }) => {
-  await signIn(page, 'creative-owner')
-  await selectBusiness(page)
-  await createCampaign(page, 'Synthetic creative browser fixture')
-  await button(page, 'Creative').click()
-  await button(page, 'Save creative plan').click()
-  await expect(page.getByLabel('Plan revision')).toHaveValue(/^[0-9a-f-]{36}$/)
-  await page.getByLabel('Upload demo fixture').setInputFiles(fileURLToPath(
-    new URL('../../backend/app/creative_fixtures/demo.png', import.meta.url),
-  ))
-  await expect(page.getByLabel('Reference image')).toHaveValue(/^[0-9a-f-]{36}$/)
-  await page.getByLabel('Language', { exact: true }).selectOption('ar-EG')
-  await page.getByLabel('Aspect ratio').selectOption('9:16')
-  await button(page, 'Queue image').click()
-  await expect(page.getByText('Queued', { exact: false })).toBeVisible()
-  const worked = await request.post('/__e2e/creative/step', { headers: { 'X-MarketPilot-E2E': token } })
-  expect(await worked.json()).toEqual({ processed: true })
-  const preview = page.getByRole('img', { name: 'Synthetic promotional image preview' })
-  await expect(preview).toBeVisible({ timeout: 14_000 })
-  await expect.poll(() => preview.evaluate((image) => image.naturalHeight)).toBe(960)
-  const media = await preview.getAttribute('src')
-  await button(page, 'Approve').click()
-  await expect(page.getByText('Approved', { exact: false })).toBeVisible()
-  expect((await request.get(media)).status()).toBe(401)
-  await signOut(page)
-  await expect(preview).toHaveCount(0)
+  const diagnostics = []
+  const record = (entry) => { if (diagnostics.length < 48) diagnostics.push(entry) }
+  const endpoint = (url) => new URL(url).pathname.match(/\/creative-(plans|uploads|assets|jobs|variants)(?:\/|$)/)?.[1]
+  const postUploadReads = new WeakSet()
+  let planSaved = false
+  let uploadAccepted = false
+  let uploadRequests = 0
+  page.on('request', (request) => {
+    const route = endpoint(request.url())
+    if (route === 'uploads') uploadRequests++
+    if (uploadAccepted && route === 'assets' && request.method() === 'GET') postUploadReads.add(request)
+  })
+  page.on('response', (response) => {
+    const route = endpoint(response.url())
+    const method = response.request().method()
+    const status = response.status()
+    if (method === 'POST' && status === 201) {
+      if (route === 'plans') planSaved = true
+      if (route === 'uploads') uploadAccepted = true
+    }
+    if (route) record({ route, method, status })
+  })
+  page.on('requestfailed', (request) => {
+    const route = endpoint(request.url())
+    if (route) record({ route, method: request.method(), event: 'request_failed' })
+  })
+  page.on('console', (message) => { if (message.type() === 'error') record({ event: 'browser_console_error' }) })
+  page.on('pageerror', () => record({ event: 'uncaught_browser_error' }))
+
+  try {
+    await signIn(page, 'creative-owner')
+    await selectBusiness(page)
+    await createCampaign(page, 'Synthetic creative browser fixture')
+    const campaign = campaignPath(page)
+    const plansPath = campaign + '/creative-plans'
+    const uploadsPath = campaign + '/creative-uploads'
+    const assetsPath = campaign + '/creative-assets'
+    const jobsPath = campaign + '/creative-jobs'
+    const fixture = fileURLToPath(new URL('../../backend/app/creative_fixtures/demo.png', import.meta.url))
+    await button(page, 'Creative').click()
+    const file = page.getByLabel('Upload demo fixture')
+    const reference = page.getByLabel('Reference image')
+    await expect(file).toBeEnabled()
+
+    // The saved plan can render while the plan action is still refreshing the asset list. The upload
+    // input must stay disabled, and setInputFiles does not wait for it to be enabled.
+    const refetchStarted = Promise.withResolvers()
+    const finishRefetch = Promise.withResolvers()
+    const assetUrl = (url) => url.pathname === assetsPath
+    let held = false
+    const holdAssetRefetch = async (route) => {
+      if (!held && planSaved && route.request().method() === 'GET') {
+        held = true
+        refetchStarted.resolve()
+        await finishRefetch.promise
+      }
+      await route.fallback()
+    }
+    await page.route(assetUrl, holdAssetRefetch)
+    try {
+      const [saved] = await Promise.all([
+        responseFor(page, 'POST', plansPath), button(page, 'Save creative plan').click(),
+      ])
+      expect(saved.status(), 'Save creative plan').toBe(201)
+      await expect(page.getByLabel('Plan revision')).toHaveValue(/^[0-9a-f-]{36}$/)
+      await refetchStarted.promise
+      await expect(file).toBeDisabled()
+      await file.setInputFiles(fixture)
+      await expect(reference).toHaveValue('')
+      expect(uploadRequests, 'A file set during the pending plan action sends no upload').toBe(0)
+      await file.setInputFiles([])
+    } finally {
+      finishRefetch.resolve()
+    }
+
+    await expect(file).toBeEnabled()
+    const headers = await tenantHeaders(page)
+    const beforeUpload = await page.request.get(assetsPath, { headers })
+    expect(beforeUpload.status()).toBe(200)
+    expect(await beforeUpload.json()).toEqual([])
+    const uploaded = responseFor(page, 'POST', uploadsPath)
+    const assetRefresh = page.waitForResponse((response) =>
+      postUploadReads.has(response.request()) && new URL(response.url()).pathname === assetsPath && response.ok())
+    // If the POST fails, the ready-list waiter is still active until the page closes.
+    void assetRefresh.catch(() => {})
+    await file.setInputFiles(fixture)
+    const upload = await uploaded
+    expect(upload.status(), 'Normalize and publish the fixture').toBe(201)
+    await assetRefresh
+    const readyAssets = await page.request.get(assetsPath, { headers })
+    expect(readyAssets.status()).toBe(200)
+    const listed = await readyAssets.json()
+    expect(listed).toHaveLength(1)
+    const [asset] = listed
+    expect(asset).toMatchObject({ kind: 'upload', mime_type: 'image/png', width: 96, height: 64 })
+    record({ event: 'normalized_asset_listed' })
+    await expect(reference).toHaveValue(asset.id)
+    expect(uploadRequests).toBe(1)
+
+    const sourceMedia = '/api/v1/businesses/' + headers['X-Business-ID'] + '/creative-assets/' + asset.id + '/media'
+    const readyMedia = await page.request.head(sourceMedia)
+    record({ event: 'normalized_media_head', status: readyMedia.status() })
+    expect(readyMedia.status()).toBe(200)
+    expect(readyMedia.headers()['content-type']).toBe('image/png')
+
+    await page.getByLabel('Language', { exact: true }).selectOption('ar-EG')
+    await page.getByLabel('Aspect ratio').selectOption('9:16')
+    const [admitted] = await Promise.all([
+      responseFor(page, 'POST', jobsPath), button(page, 'Queue image').click(),
+    ])
+    expect(admitted.status(), 'Queue image using the normalized asset').toBe(202)
+    expect(admitted.request().postDataJSON().input_asset_id).toBe(asset.id)
+    const jobList = await page.request.get(jobsPath, { headers })
+    expect(jobList.status()).toBe(200)
+    const jobs = await jobList.json()
+    expect(jobs).toHaveLength(1)
+    const [job] = jobs
+    await expect(page.getByText('Queued', { exact: false })).toBeVisible()
+    const worked = await request.post('/__e2e/creative/step', { headers: { 'X-MarketPilot-E2E': token } })
+    record({ event: 'worker_step', status: worked.status() })
+    const result = await page.request.get(jobsPath + '/' + job.id, { headers })
+    record({ event: 'worker_job_status', status: result.status() })
+    expect(result.status()).toBe(200)
+    const { state, error_code: errorCode } = await result.json()
+    record({
+      state: ['queued', 'running', 'completed', 'failed', 'canceled', 'ambiguous'].includes(state) ? state : 'unknown',
+      errorCode: ['worker_lost', 'render_failed', 'access_ended'].includes(errorCode) ? errorCode : null,
+    })
+    expect(worked.status()).toBe(200)
+    expect((await worked.json()).processed).toBe(true)
+    expect(state).toBe('completed')
+
+    const preview = page.getByRole('img', { name: 'Synthetic promotional image preview' })
+    await expect(preview).toBeVisible({ timeout: 14_000 })
+    await expect.poll(() => preview.evaluate((image) => image.naturalHeight)).toBe(960)
+    const media = await preview.getAttribute('src')
+    const [reviewed] = await Promise.all([
+      responseFor(page, 'PATCH', /\/creative-variants\/[^/]+\/review$/), button(page, 'Approve').click(),
+    ])
+    expect(reviewed.status(), 'Approve the completed draft').toBe(200)
+    await expect(page.getByText('Approved', { exact: false })).toBeVisible()
+    expect((await request.get(media)).status()).toBe(401)
+    await signOut(page)
+    await expect(preview).toHaveCount(0)
+  } catch (error) {
+    console.error('Creative browser diagnostics', JSON.stringify({ uploadRequests, diagnostics }))
+    throw error
+  }
 })
 
 test('marketing CRUD, bilingual generation, review and history persist across reload', async ({ page }) => {
