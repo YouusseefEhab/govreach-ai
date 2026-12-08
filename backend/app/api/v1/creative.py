@@ -11,7 +11,7 @@ from sqlalchemy import select
 from app.api.dependencies.auth import CurrentSession, DatabaseSession
 from app.api.dependencies.tenant import TENANT_ERRORS, EditableCampaign, PrivateRoute, ReadableCampaign, ReadTenant, WriteTenant
 from app.core.config import settings
-from app.creative_media import InvalidImage, synthetic_upload
+from app.creative_media import ARABIC_DESCRIPTION_MAX, ARABIC_HEADLINE_MAX, InvalidImage, arabic_copy_available, synthetic_upload
 from app.creative_storage import MAX_BYTES, LocalAssetStore, StorageError
 from app.models.creative import assets, job_inputs, jobs, objects, plans, variants
 from app.repositories.campaign import get_campaign_for_update
@@ -49,8 +49,14 @@ class CreativeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ArabicCopy(CreativeRequest):
+    headline: str = Field(min_length=1, max_length=ARABIC_HEADLINE_MAX)
+    description: str = Field(min_length=1, max_length=ARABIC_DESCRIPTION_MAX)
+
+
 class PlanCreate(CreativeRequest):
     theme: Literal["blue", "amber"] = "blue"
+    arabic_copy: ArabicCopy | None = None
 
 
 class ImageJobCreate(CreativeRequest):
@@ -69,6 +75,7 @@ class PlanRead(BaseModel):
     id: UUID
     revision: int
     theme: Literal["blue", "amber"]
+    arabic_copy_source: Literal["approved", "editor"] | None
     created_at: datetime
 
 
@@ -111,7 +118,11 @@ def job_read(row):
 
 
 def plan_read(row):
-    return {"id": row["id"], "revision": row["revision"], "theme": row["snapshot"]["theme"], "created_at": row["created_at"]}
+    snapshot = row["snapshot"]
+    return {
+        "id": row["id"], "revision": row["revision"], "theme": snapshot["theme"], "created_at": row["created_at"],
+        "arabic_copy_source": snapshot.get("arabic_copy_source") if arabic_copy_available(snapshot) else None,
+    }
 
 
 def asset_read(row):

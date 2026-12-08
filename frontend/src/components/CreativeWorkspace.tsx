@@ -29,12 +29,14 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
     refetchInterval: refreshMedia,
   })
   const [theme, setTheme] = useState<CreativePlan['theme']>('blue')
+  const [headline, setHeadline] = useState('')
+  const [description, setDescription] = useState('')
   const [selectedPlan, selectPlan] = useState('')
   const [locale, setLocale] = useState<CreativeLocale>(campaign.language === 'arabic' ? 'ar-EG' : 'en')
   const [ratio, setRatio] = useState<CreativeRatio>('1:1')
   const [asset, selectAsset] = useState('')
   const [pending, setPending] = useState(false)
-  const [error, setError] = useState<unknown>(null)
+  const [error, setError] = useState<{ cause: unknown; fallback?: string } | null>(null)
   const controller = useRef<AbortController | null>(null)
   const retryKey = useRef<{ fingerprint: string; key: string } | null>(null)
   useEffect(() => {
@@ -42,7 +44,7 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
     return () => { window.clearInterval(timer); controller.current?.abort() }
   }, [refreshMemberships])
 
-  async function action(execute: (signal: AbortSignal) => Promise<unknown>) {
+  async function action(execute: (signal: AbortSignal) => Promise<unknown>, validationMessage?: string) {
     if (controller.current) return
     const current = new AbortController()
     controller.current = current
@@ -55,7 +57,10 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
         await qc.invalidateQueries({ queryKey: query })
       }
     } catch (failure) {
-      if (!current.signal.aborted) setError(failure)
+      if (!current.signal.aborted) setError({
+        cause: failure,
+        fallback: failure instanceof ApiError && failure.status === 422 ? validationMessage : undefined,
+      })
     } finally {
       if (!current.signal.aborted) setPending(false)
       if (controller.current === current) controller.current = null
@@ -74,6 +79,10 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
   const loadError = plans.error ?? jobs.error ?? assets.error ?? variants.error
   if (loadError) return <ApiNotice error={loadError} fallback="creative.unavailable" />
   const plan = selectedPlan || plans.data?.[0]?.id
+  const planDetails = plans.data?.find((item) => item.id === plan)
+  const arabicEnabled = campaign.language !== 'english'
+  const arabicMissing = locale === 'ar-EG' && !planDetails?.arabic_copy_source
+  const mediaById = new Map(assets.data?.map((item) => [item.id, item]))
   const inputs = assets.data?.filter((item) => item.kind === 'upload') ?? []
   return (
     <section className="card creative" aria-label={t('creative.title')}>
@@ -81,19 +90,45 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
       <div className="card__body stack">
         <p className="muted">{t('creative.synthetic')}</p>
         {canEdit && <>
-          <div className="row">
-            <label>{t('creative.theme')} <select className="select" value={theme} onChange={(event) => setTheme(event.target.value as CreativePlan['theme'])}>
-              <option value="blue">{t('creative.blue')}</option><option value="amber">{t('creative.amber')}</option>
-            </select></label>
-            <button className="btn btn-ghost" type="button" disabled={pending} onClick={() => void action(async (signal) => {
-              const saved = await endpoints.plan(theme, signal)
+          <form className="stack" onSubmit={(event) => {
+            event.preventDefault()
+            const arabicCopy = { headline: headline.trim(), description: description.trim() }
+            void action(async (signal) => {
+              const saved = await endpoints.plan({
+                theme,
+                ...(arabicEnabled && (arabicCopy.headline || arabicCopy.description) && { arabic_copy: arabicCopy }),
+              }, signal)
               if (!signal.aborted) selectPlan(saved.id)
-            })}>{t('creative.newPlan')}</button>
+            }, 'creative.invalidCopy')
+          }}>
+            {arabicEnabled && <fieldset className="creative__copy stack">
+              <legend>{t('creative.arabicCopy')}</legend>
+              <p id="creative-copy-help" className="muted">{t('creative.copyHelp')}</p>
+              <div className="field">
+                <label htmlFor="creative-arabic-headline">{t('creative.arabicHeadline')}</label>
+                <input id="creative-arabic-headline" className="input" dir="rtl" lang="ar-EG" aria-describedby="creative-copy-help"
+                  maxLength={120} value={headline} required={!!description.trim()} onChange={(event) => setHeadline(event.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor="creative-arabic-description">{t('creative.arabicDescription')}</label>
+                <textarea id="creative-arabic-description" className="textarea" dir="rtl" lang="ar-EG"
+                  aria-describedby="creative-copy-help" maxLength={600} value={description}
+                  required={!!headline.trim()} onChange={(event) => setDescription(event.target.value)} />
+              </div>
+            </fieldset>}
+            <div className="row">
+              <label>{t('creative.theme')} <select className="select" value={theme} onChange={(event) => setTheme(event.target.value as CreativePlan['theme'])}>
+                <option value="blue">{t('creative.blue')}</option><option value="amber">{t('creative.amber')}</option>
+              </select></label>
+              <button className="btn btn-ghost" type="submit" disabled={pending}>{t('creative.newPlan')}</button>
+            </div>
+          </form>
+          <div className="row">
             <label>{t('creative.upload')} <input type="file" accept="image/png,image/jpeg" disabled={pending} onChange={(event) => {
               const file = event.target.files?.[0]
               event.target.value = ''
               if (!file) return
-              if (file.size > 10 * 1024 * 1024) { setError(new ApiError(413)); return }
+              if (file.size > 10 * 1024 * 1024) { setError({ cause: new ApiError(413) }); return }
               void action(async (signal) => {
                 const uploaded = await endpoints.upload(file, signal)
                 if (!signal.aborted) selectAsset(uploaded.id)
@@ -102,8 +137,8 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
           </div>
           <form className="row" onSubmit={(event) => {
             event.preventDefault()
-            if (!plan) return
-            const data: CreativeJobInput = { plan_id: plan, locale, ratio, ...(asset && { input_asset_id: asset }) }
+            if (!planDetails || arabicMissing) return
+            const data: CreativeJobInput = { plan_id: planDetails.id, locale, ratio, ...(asset && { input_asset_id: asset }) }
             queueOrRetry(JSON.stringify(data), (key, signal) => endpoints.queue(data, key, signal))
           }}>
             <label>{t('creative.plan')} <select className="select" value={plan ?? ''} onChange={(event) => selectPlan(event.target.value)}>
@@ -121,11 +156,17 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
               <option value="">{t('creative.noReference')}</option>
               {inputs.map((item, index) => <option key={item.id} value={item.id}>{index + 1} · {item.width} × {item.height}</option>)}
             </select></label>
-            <button type="submit" className="btn btn-gold" disabled={!plan || pending}>{t('creative.queue')}</button>
+            <button type="submit" className="btn btn-gold" disabled={!planDetails || arabicMissing || pending}
+              aria-describedby={arabicMissing && planDetails ? 'creative-arabic-missing' : undefined}>{t('creative.queue')}</button>
           </form>
+          {arabicMissing && planDetails && <p id="creative-arabic-missing" role="status">{t('creative.arabicMissing')}</p>}
+          {locale === 'ar-EG' && planDetails?.arabic_copy_source && (
+            <p className="muted" role="status">{t(`creative.copySource.${planDetails.arabic_copy_source}`)}</p>
+          )}
         </>}
         {pending && <p role="status">{t('common.loading')}</p>}
-        {error != null && <ApiNotice error={error} fallback={error instanceof ApiError && error.status === 409 ? 'creative.conflict' : 'creative.failed'} />}
+        {error && <ApiNotice error={error.cause} fallback={error.fallback ??
+          (error.cause instanceof ApiError && error.cause.status === 409 ? 'creative.conflict' : 'creative.failed')} />}
         <h3>{t('creative.jobs')}</h3>
         <ul className="stack" aria-live="polite">
           {jobs.data?.map((job) => <li key={job.id} className="row">
@@ -133,36 +174,40 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
             {canEdit && ['queued', 'running'].includes(job.state) && (
               <button type="button" className="btn btn-ghost btn-sm" disabled={pending} onClick={() => void action((signal) => endpoints.cancel(job.id, signal))}>{t('creative.cancel')}</button>
             )}
-            {canEdit && ['failed', 'canceled'].includes(job.state) && (
+            {job.error_code === 'arabic_copy_required' && <span>{t('creative.arabicMissing')}</span>}
+            {canEdit && job.error_code !== 'arabic_copy_required' && ['failed', 'canceled'].includes(job.state) && (
               <button type="button" className="btn btn-ghost btn-sm" disabled={pending} onClick={() => queueOrRetry(job.id, (key, signal) => endpoints.retry(job.id, key, signal))}>{t('creative.retry')}</button>
             )}
           </li>)}
         </ul>
-        {variants.data?.map((item) => (
-          <article className="card creative__variant" key={item.id}>
-            {assets.data?.some((asset) => asset.id === item.asset_id) && (
-              <img src={endpoints.preview(item.asset_id)} alt={t('creative.preview')} loading="lazy" />
-            )}
-            <p>{t(`creative.${item.review_status}`)} · <bdi>{item.locale} / {item.ratio}</bdi></p>
-            <div className="row">
-              {isOwner && assets.data?.some((asset) => asset.id === item.asset_id) && (['approved', 'rejected'] as const).map((decision) => (
-                <button key={decision} type="button" className="btn btn-ghost btn-sm" disabled={pending || item.review_status === decision}
-                  onClick={() => void action((signal) => endpoints.review(item, decision, signal))}
-                >{t(decision === 'approved' ? 'det.approve' : 'det.reject')}</button>
-              ))}
-              {canEdit && jobs.data?.some((job) => job.id === item.job_id) && (
-                <button type="button" className="btn btn-ghost btn-sm" disabled={pending} onClick={() => {
-                  const job = jobs.data?.find((entry) => entry.id === item.job_id)
-                  if (!job) return
-                  selectPlan(job.plan_id)
-                  setLocale(job.locale)
-                  setRatio(job.ratio)
-                  selectAsset('')
-                }}>{t('creative.useSettings')}</button>
+        <div className="creative__previews">
+          {variants.data?.map((item) => {
+            const media = mediaById.get(item.asset_id)
+            const job = jobs.data?.find((entry) => entry.id === item.job_id)
+            return <article className="card creative__variant" key={item.id} data-ratio={item.ratio}>
+              {media && (
+                <img src={endpoints.preview(item.asset_id)} alt={t('creative.preview')} loading="lazy"
+                  width={media.width} height={media.height} />
               )}
-            </div>
-          </article>
-        ))}
+              <p>{t(`creative.${item.review_status}`)} · <bdi>{item.locale} / {item.ratio}</bdi></p>
+              <div className="row">
+                {isOwner && media && (['approved', 'rejected'] as const).map((decision) => (
+                  <button key={decision} type="button" className="btn btn-ghost btn-sm" disabled={pending || item.review_status === decision}
+                    onClick={() => void action((signal) => endpoints.review(item, decision, signal))}
+                  >{t(decision === 'approved' ? 'det.approve' : 'det.reject')}</button>
+                ))}
+                {canEdit && job && (
+                  <button type="button" className="btn btn-ghost btn-sm" disabled={pending} onClick={() => {
+                    selectPlan(job.plan_id)
+                    setLocale(job.locale)
+                    setRatio(job.ratio)
+                    selectAsset('')
+                  }}>{t('creative.useSettings')}</button>
+                )}
+              </div>
+            </article>
+          })}
+        </div>
       </div>
     </section>
   )

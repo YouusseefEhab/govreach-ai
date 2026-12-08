@@ -16,11 +16,12 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.recovery_guard import require_released_database
-from app.creative_media import InvalidImage, normalize
+from app.creative_media import InvalidImage, arabic_copy_available, normalize, validate_arabic_copy
 from app.creative_storage import AssetStore, StorageError
 from app.models.creative import assets, job_inputs, jobs, objects, plans, quota, reservations, variants
 from app.providers.text import GenerationError
 from app.repositories.campaign import get_campaign_for_update
+from app.repositories.generated_content import recent_approved_arabic_contents
 from app.services import auth, security_audit
 from app.services.provider_input import validate_provider_inputs
 from app.services.tenant import BusinessNotFound, PermissionDenied, get_tenant, require_role
@@ -28,6 +29,11 @@ from app.services.tenant import BusinessNotFound, PermissionDenied, get_tenant, 
 
 LEASE_SECONDS = 60
 TERMINAL = ("completed", "failed", "canceled", "ambiguous")
+ARABIC_COPY_REQUIRED = "Save a new creative plan with an Arabic headline and description, or approve suitable Arabic campaign text."
+
+
+class ArabicCopyRequired(Exception):
+    pass
 
 
 def scoped(table, business_id, campaign_id):
@@ -91,7 +97,7 @@ def _check_storage_capacity(db, business):
 
 def make_plan(db, tenant, campaign, options):
     snapshot = {
-        "version": 1, "theme": options.theme, "business_name": campaign.business_name or campaign.title,
+        "version": 2, "theme": options.theme, "business_name": campaign.business_name or campaign.title,
         "offer": campaign.offer_summary or "", "brief": campaign.brief or "", "audience": campaign.target_audience or "",
         "objective": campaign.objective, "locale": campaign.language,
     }
@@ -101,6 +107,32 @@ def make_plan(db, tenant, campaign, options):
         raise HTTPException(422, "Remove credential-like text before saving the creative plan") from None
     if len(json.dumps(snapshot).encode()) > 8192:
         raise HTTPException(422, "Creative plan is too large")
+    if options.arabic_copy is not None:
+        if campaign.language == "english":
+            raise HTTPException(422, "Arabic copy requires Arabic to be enabled for the campaign")
+        try:
+            provided = options.arabic_copy.model_dump()
+            validate_provider_inputs(provided)
+            snapshot.update(arabic_copy=validate_arabic_copy(**provided), arabic_copy_source="editor")
+        except GenerationError:
+            raise HTTPException(422, "Remove credential-like text before saving the creative plan") from None
+        except InvalidImage:
+            raise HTTPException(422, "Enter an Arabic headline and description that fit the image. Shorten the copy if needed.") from None
+        if len(json.dumps(snapshot).encode()) > 8192:
+            raise HTTPException(422, "Creative plan is too large")
+    elif campaign.language in {"both", "arabic"}:
+        for source in recent_approved_arabic_contents(db, tenant.business_id, campaign.id):
+            if not isinstance(source.content, dict):
+                continue
+            try:
+                copy = validate_arabic_copy(source.content.get("headline"), source.content.get("awareness_message"))
+                validate_provider_inputs(copy)
+            except (InvalidImage, GenerationError):
+                continue
+            with_copy = {**snapshot, "arabic_copy": copy, "arabic_copy_source": "approved", "arabic_content_id": source.id}
+            if len(json.dumps(with_copy).encode()) <= 8192:
+                snapshot = with_copy
+                break
     revision = (db.scalar(select(func.max(plans.c.revision)).where(
         *scoped(plans, tenant.business_id, campaign.id),
     )) or 0) + 1
@@ -132,6 +164,8 @@ def admit(db, tenant, campaign, options, key, *, retry_of=None):
             raise HTTPException(409, "Idempotency key is already in use")
         db.commit()
         return existing
+    if options.locale == "ar-EG" and not arabic_copy_available(plan["snapshot"]):
+        raise HTTPException(422, ARABIC_COPY_REQUIRED)
     if options.input_asset_id is not None:
         asset = row(db, assets, tenant.business_id, campaign.id, options.input_asset_id)
         if asset["deleted_at"] is not None or asset["kind"] != "upload":
@@ -207,14 +241,16 @@ def _prepare(bind, claim):
     with Session(bind) as db, db.begin():
         guard(db)
         _authorize_worker(db, claim)
+        scope = (claim["business_id"], claim["campaign_id"])
+        plan = row(db, plans, *scope, claim["plan_id"])
+        if claim["locale"] == "ar-EG" and not arabic_copy_available(plan["snapshot"]):
+            raise ArabicCopyRequired
         gate(db)
         _authorize_worker(db, claim)
         if _check_counts(db, claim["actor_id"], claim["business_id"]):
             db.execute(jobs.update().where(jobs.c.id == claim["id"]).values(state="queued", fence=None, lease_until=None))
             return None
         _check_storage_capacity(db, claim["business_id"])
-        scope = (claim["business_id"], claim["campaign_id"])
-        plan = row(db, plans, *scope, claim["plan_id"])
         source_id = db.scalar(select(job_inputs.c.asset_id).where(job_inputs.c.job_id == claim["id"]))
         source = None
         if source_id is not None:
@@ -300,6 +336,8 @@ def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _st
             checkpoint("before_commit")
     except (auth.InvalidSession, BusinessNotFound, PermissionDenied):
         _dispose(bind, claim, object_id, "canceled", error="access_ended")
+    except ArabicCopyRequired:
+        _dispose(bind, claim, object_id, "failed", error="arabic_copy_required")
     except (HTTPException, InvalidImage, StorageError, OSError, subprocess.SubprocessError):
         _dispose(bind, claim, object_id, "failed", error="render_failed")
     return True

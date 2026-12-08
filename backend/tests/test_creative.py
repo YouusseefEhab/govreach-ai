@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import Base
-from app.creative_media import DemoImageProvider, InvalidImage, normalize, synthetic_upload
+from app.creative_media import DemoImageProvider, InvalidImage, normalize, synthetic_upload, visual
 from app.creative_storage import LocalAssetStore, StorageError
 from app.main import app
 from app.models import AuthSession, Campaign, Membership, SecurityAuditEvent
@@ -34,6 +34,7 @@ MARKETING = {
     "business_name": "Demo Bakery", "offer_summary": "Made for weekend pickup",
     "target_audience": "Local families", "language": "both", "brief": "Use a simple layout",
 }
+ARABIC_COPY = {"headline": "معجنات Cairo 24", "description": "استلم علبة المعجنات (الجمعة)، الساعة ١٢!"}
 
 
 @pytest.fixture
@@ -171,6 +172,125 @@ def test_confirmed_invalid_output_can_be_retried(client, test_engine, store):
     assert len(client.get(path + "-variants").json()) == 1
 
 
+def test_arabic_copy_comes_from_approved_history_or_editor_and_is_frozen(client, test_engine, store, provider):
+    path, english = create_plan(client)
+    campaign = path.removesuffix("/creative")
+    initial_arabic = {**english, "locale": "ar-EG"}
+    rejected = queue(client, path, initial_arabic)
+    assert rejected.status_code == 422
+    assert "Arabic headline and description" in rejected.json()["detail"]
+    with test_engine.connect() as connection:
+        assert connection.execute(select(reservations)).first() is None
+
+    generated = client.post(campaign + "/generate-text", json={})
+    assert generated.status_code == 201, generated.text
+    arabic, english_text = generated.json()["contents"]
+    assert (arabic["language"], english_text["language"]) == ("arabic", "english")
+    contents = "/api/v1/contents/"
+    assert client.patch(contents + str(english_text["id"]), json={"review_status": "approved"}).status_code == 200
+    no_approval = client.post(path + "-plans", json={})
+    assert no_approval.status_code == 201
+    assert no_approval.json()["arabic_copy_source"] is None
+    assert client.patch(contents + str(arabic["id"]), json={"review_status": "approved"}).status_code == 200
+    newer = client.post(campaign + "/generate-text", json={})
+    assert newer.status_code == 201
+    newer_arabic = contents + str(newer.json()["contents"][0]["id"])
+    assert client.patch(newer_arabic, json={"content": {"headline": "An English-only headline"}}).status_code == 200
+    assert client.patch(newer_arabic, json={"review_status": "approved"}).status_code == 200
+
+    approved = client.post(path + "-plans", json={})
+    assert approved.status_code == 201, approved.text
+    approved_id = approved.json()["id"]
+    assert approved.json()["arabic_copy_source"] == "approved"
+    first_arabic = {**initial_arabic, "plan_id": approved_id, "ratio": "9:16"}
+    assert queue(client, path, first_arabic).status_code == 202
+    assert creative.process_one(test_engine, store)
+    [original] = client.get(path + "-variants").json()
+    assert original["review_status"] == "draft"
+    review = path + f"-variants/{original['id']}/review"
+    assert client.patch(review, json={"decision": "approved", "expected_version": 0}).status_code == 200
+    media = f"/api/v1/businesses/{client.headers['X-Business-ID']}/creative-assets/{original['asset_id']}/media"
+    approved_bytes = client.get(media).content
+
+    updated = client.patch(contents + str(arabic["id"]), json={"content": {"headline": "عنوان جديد للمراجعة"}})
+    assert updated.status_code == 200
+    assert updated.json()["review_status"] == "draft"
+    replaced = client.post(path + "-plans", json={"arabic_copy": ARABIC_COPY})
+    assert replaced.status_code == 201, replaced.text
+    assert replaced.json()["arabic_copy_source"] == "editor"
+    for spec in (first_arabic, {**first_arabic, "plan_id": replaced.json()["id"]}, english):
+        assert queue(client, path, spec).status_code == 202
+        assert creative.process_one(test_engine, store)
+
+    results = client.get(path + "-variants").json()
+    assert len(results) == 4
+    assert [(item["locale"], item["review_status"]) for item in results] == [
+        ("en", "draft"), ("ar-EG", "draft"), ("ar-EG", "draft"), ("ar-EG", "approved"),
+    ]
+    assert results[-1]["id"] == original["id"]
+    assert client.get(media).content == approved_bytes
+    regenerate_media = media.replace(original["asset_id"], results[-2]["asset_id"])
+    assert client.get(regenerate_media).content == approved_bytes
+
+    with test_engine.connect() as connection:
+        old, new = [connection.scalar(select(plans.c.snapshot).where(plans.c.id == UUID(key)))
+                    for key in (approved_id, replaced.json()["id"])]
+    assert (old["business_name"], old["offer"]) == (MARKETING["business_name"], MARKETING["offer_summary"])
+    assert old["arabic_content_id"] == arabic["id"]
+    assert old["arabic_copy"] == {
+        "headline": arabic["content"]["headline"], "description": arabic["content"]["awareness_message"],
+    }
+    assert new["arabic_copy"] == ARABIC_COPY
+
+
+@pytest.mark.parametrize("copy", [
+    {"headline": "English only", "description": ARABIC_COPY["description"]},
+    {"headline": ARABIC_COPY["headline"], "description": "English only ١٢،!"},
+    {"headline": "نص\u202e مخفي", "description": ARABIC_COPY["description"]},
+    {"headline": ARABIC_COPY["headline"], "description": "صورة " + "X" * 590},
+    {"headline": ARABIC_COPY["headline"]},
+])
+def test_invalid_editor_copy_is_rejected_without_creating_a_plan(client, test_engine, store, copy):
+    path, _ = create_plan(client)
+    invalid = client.post(path + "-plans", json={"arabic_copy": copy})
+    assert invalid.status_code == 422
+    assert len(client.get(path + "-plans").json()) == 1
+
+
+def test_credential_in_editor_copy_is_rejected_without_echoing_it(client, test_engine, store):
+    path, _ = create_plan(client)
+    marker = "AIza" + "a" * 34 + "-"
+    copy = {**ARABIC_COPY, "description": f"رمز تجريبي {marker}"}
+    result = client.post(path + "-plans", json={"arabic_copy": copy})
+    assert result.status_code == 422
+    assert marker not in result.text
+    assert len(client.get(path + "-plans").json()) == 1
+
+
+def test_pre_localization_queued_arabic_fails_without_rendering(client, test_engine, store):
+    path, options = create_plan(client)
+    admitted = queue(client, path, options)
+    assert admitted.status_code == 202
+    with test_engine.begin() as connection:
+        snapshot = connection.scalar(select(plans.c.snapshot))
+        connection.execute(plans.update().values(snapshot={**snapshot, "version": 1}))
+        connection.execute(jobs.update().values(locale="ar-EG"))
+
+    assert client.get(path + "-plans").json()[0]["arabic_copy_source"] is None
+    assert queue(client, path, {**options, "locale": "ar-EG"}).status_code == 422
+
+    def unexpected_render(*_):
+        pytest.fail("A legacy Arabic plan without Arabic copy must fail before rendering")
+
+    assert creative.process_one(test_engine, store, render=unexpected_render)
+    state = client.get(path + "-jobs/" + admitted.json()["id"]).json()
+    assert (state["state"], state["error_code"]) == ("failed", "arabic_copy_required")
+    assert_empty(test_engine)
+    assert not list(store.root.iterdir())
+    assert queue(client, path, options).status_code == 202
+    assert creative.process_one(test_engine, store)
+
+
 class WorkerStopped(BaseException):
     pass
 
@@ -265,12 +385,25 @@ def test_each_daily_limit_serializes_admission(client, test_engine, store, monke
 
 @pytest.mark.parametrize("locale,ratio", [("en", "1:1"), ("ar-EG", "9:16"), ("en", "16:9")])
 def test_deterministic_image_dimensions_and_bidi(locale, ratio):
-    snapshot = {"theme": "amber", "business_name": "Demo Bakery مخبز", "offer": "Pickup this weekend"}
+    snapshot = {
+        "version": 2, "theme": "amber", "business_name": "Demo Bakery", "offer": "Pickup this weekend",
+        "arabic_copy": ARABIC_COPY,
+    }
     provider = DemoImageProvider()
     first = provider.render(snapshot, locale, ratio, None)
     assert first == provider.render(snapshot, locale, ratio, None)
+    changed_english = {**snapshot, "business_name": "Different bakery", "offer": "Order on Friday"}
+    changed_arabic = {**snapshot, "arabic_copy": {"headline": "مخبز مختلف", "description": "اطلب يوم الجمعة"}}
+    assert (first == provider.render(changed_english, locale, ratio, None)) == (locale == "ar-EG")
+    assert (first == provider.render(changed_arabic, locale, ratio, None)) == (locale == "en")
     with Image.open(BytesIO(first)) as image:
         assert image.width * int(ratio.split(":")[1]) == image.height * int(ratio.split(":")[0])
+
+
+def test_arabic_visual_order_preserves_brand_numbers_and_mirrors_brackets():
+    assert visual("Cairo 24 (طازج)، استلام ١٢!", rtl=True) == (
+        "!١٢ \ufee1\ufefc\ufe98\ufeb3\ufe8d ،(\ufe9d\ufeaf\ufe8e\ufec3) Cairo 24"
+    )
 
 
 def test_signature_payload_bounds_metadata_and_storage_manifest(tmp_path):

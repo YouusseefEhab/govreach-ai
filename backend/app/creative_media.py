@@ -6,9 +6,11 @@ import json
 from pathlib import Path
 import sys
 from typing import Protocol
+from unicodedata import category, name
 
 from arabic_reshaper import reshape
 from bidi import get_display
+from bidi.algorithm import get_display as get_rtl_display
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
@@ -17,6 +19,9 @@ MAX_BYTES = 10 * 1024 * 1024
 SIZES = {"1:1": (720, 720), "9:16": (540, 960), "16:9": (960, 540)}
 PALETTES = {"blue": ("#052852", "#1268a1"), "amber": ("#452814", "#9c4a19")}
 SIGNATURES = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
+ARABIC_HEADLINE_MAX = 120
+ARABIC_DESCRIPTION_MAX = 600
+MARGIN = 56
 
 
 class InvalidImage(ValueError):
@@ -64,21 +69,64 @@ def synthetic_upload(data: bytes, mime_type: str) -> tuple[bytes, int, int]:
     return normalize(data, mime_type)
 
 
-def visual(value: str) -> str:
-    return get_display(reshape(" ".join(value.split())))
+def visual(value: str, *, rtl: bool = False) -> str:
+    shaped = reshape(" ".join(value.split()))
+    # Pillow's BASIC layout draws visual order directly, including mirrored brackets.
+    return get_rtl_display(shaped, base_dir="R") if rtl else get_display(shaped)
 
 
-def wrap(draw, value, font, width):
+def wrap(draw, value, font, width, *, rtl=False):
     rows = []
     line = ""
     for word in value.split():
         candidate = f"{line} {word}".strip()
-        if draw.textlength(visual(candidate), font=font) > width and line:
+        if draw.textlength(visual(candidate, rtl=rtl), font=font) > width and line:
             rows.append(line)
             line = word
         else:
             line = candidate
     return [*rows, line]
+
+
+def font_at(size):
+    return ImageFont.truetype(ROOT / "creative_fonts" / "DejaVuSans.ttf", size, layout_engine=ImageFont.Layout.BASIC)
+
+
+def arabic_layout(draw, copy, width, height):
+    """Fit the original copy on all ratios without substituting or truncating text."""
+    available = width - 2 * MARGIN
+    for headline_size, description_size in ((max(23, width // 21), 20), (24, 18), (20, 16)):
+        layout = []
+        for value, size, spacing in ((copy["headline"], headline_size, 7), (copy["description"], description_size, 5)):
+            font = font_at(size)
+            lines = [visual(line, rtl=True) for line in wrap(draw, value, font, available, rtl=True)]
+            if any(draw.textlength(line, font=font) > available for line in lines):
+                break
+            layout.extend((line, font, size + spacing) for line in lines)
+        else:
+            if height // 3 + sum(step for _, _, step in layout) <= height - 96:
+                return layout
+    raise InvalidImage
+
+
+def validate_arabic_copy(headline, description):
+    copy = {}
+    for field, value, limit in (("headline", headline, ARABIC_HEADLINE_MAX),
+                                ("description", description, ARABIC_DESCRIPTION_MAX)):
+        if not isinstance(value, str) or any(category(char).startswith("C") and char not in "\r\n\t" for char in value):
+            raise InvalidImage
+        normalized = " ".join(value.split())
+        if len(normalized) > limit or not any(name(char, "").startswith("ARABIC LETTER ") for char in normalized):
+            raise InvalidImage
+        copy[field] = normalized
+    draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    for width, height in SIZES.values():
+        arabic_layout(draw, copy, width, height)
+    return copy
+
+
+def arabic_copy_available(snapshot):
+    return snapshot.get("version") == 2 and snapshot.get("arabic_copy") is not None
 
 
 class DemoImageProvider:
@@ -92,27 +140,30 @@ class DemoImageProvider:
             with Image.open(BytesIO(source), formats=["PNG"]) as fixture:
                 tile = ImageOps.fit(fixture, (width-100, height//4))
                 image.paste(tile, (50, 48))
-        font_path = ROOT / "creative_fonts" / "DejaVuSans.ttf"
-        font = ImageFont.truetype(font_path, size=max(23, width // 21), layout_engine=ImageFont.Layout.BASIC)
-        small = ImageFont.truetype(font_path, size=20, layout_engine=ImageFont.Layout.BASIC)
+        small = font_at(20)
         ar = locale == "ar-EG"
-        margin = 56
         anchor = "ra" if ar else "la"
-        x = width-margin if ar else margin
+        x = width-MARGIN if ar else MARGIN
         y = height//3
-        names = wrap(draw, snapshot["business_name"], font, width-2*margin)
-        if len(names) > 2 or any(draw.textlength(visual(line), font=font) > width-2*margin for line in names):
-            names = ["تصميم ترويجي" if ar else "Promotional design"]
-        for line in names:
-            draw.text((x, y), visual(line), font=font, fill="white", anchor=anchor)
-            y += font.size + 7
-        offer = wrap(draw, snapshot["offer"], small, width-2*margin)
-        if len(offer) <= 3 and all(draw.textlength(visual(line), font=small) <= width-2*margin for line in offer):
-            for line in offer:
-                draw.text((x, y), visual(line), font=small, fill="white", anchor=anchor)
-                y += small.size + 5
+        if ar:
+            if not arabic_copy_available(snapshot):
+                raise InvalidImage
+            layout = arabic_layout(draw, snapshot["arabic_copy"], width, height)
+        else:
+            font = font_at(max(23, width // 21))
+            available = width - 2 * MARGIN
+            names = wrap(draw, snapshot["business_name"], font, available)
+            if len(names) > 2 or any(draw.textlength(visual(line), font=font) > available for line in names):
+                names = ["Promotional design"]
+            layout = [(visual(line), font, font.size + 7) for line in names]
+            offer = wrap(draw, snapshot["offer"], small, available)
+            if len(offer) <= 3 and all(draw.textlength(visual(line), font=small) <= available for line in offer):
+                layout.extend((visual(line), small, small.size + 5) for line in offer)
+        for line, font, step in layout:
+            draw.text((x, y), line, font=font, fill="white", anchor=anchor)
+            y += step
         label = "نموذج تجريبي • اعرف المزيد" if ar else "SYNTHETIC DEMO • Learn more"
-        draw.text((x, height-80), visual(label), font=small, fill="white", anchor=anchor)
+        draw.text((x, height-80), visual(label, rtl=ar), font=small, fill="white", anchor=anchor)
         output = BytesIO()
         image.save(output, "PNG")
         return output.getvalue()

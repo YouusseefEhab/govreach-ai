@@ -165,6 +165,8 @@ test('creative fixture, worker-rendered Arabic draft, and owner review stay priv
     const file = page.getByLabel('Upload demo fixture')
     const reference = page.getByLabel('Reference image')
     await expect(file).toBeEnabled()
+    await page.getByLabel('Arabic headline').fill('معجنات Cairo 24')
+    await page.getByLabel('Arabic description').fill('استلم علبة المعجنات (الجمعة)، الساعة ١٢!')
 
     // The saved plan can render while the plan action is still refreshing the asset list. The upload
     // input must stay disabled, and setInputFiles does not wait for it to be enabled.
@@ -186,6 +188,7 @@ test('creative fixture, worker-rendered Arabic draft, and owner review stay priv
         responseFor(page, 'POST', plansPath), button(page, 'Save creative plan').click(),
       ])
       expect(saved.status(), 'Save creative plan').toBe(201)
+      expect((await saved.json()).arabic_copy_source).toBe('editor')
       await expect(page.getByLabel('Plan revision')).toHaveValue(/^[0-9a-f-]{36}$/)
       await refetchStarted.promise
       await expect(file).toBeDisabled()
@@ -264,12 +267,69 @@ test('creative fixture, worker-rendered Arabic draft, and owner review stay priv
     expect(reviewed.status(), 'Approve the completed draft').toBe(200)
     await expect(page.getByText('Approved', { exact: false })).toBeVisible()
     expect((await request.get(media)).status()).toBe(401)
+    await page.setViewportSize({ width: 320, height: 720 })
+    await button(page, 'ع').click()
+    await expect(page.locator('html')).toHaveAttribute('dir', 'rtl')
+    await expect(page.getByLabel('العنوان بالعربية')).toHaveAttribute('dir', 'rtl')
+    const arabicPreview = page.getByRole('img', { name: 'معاينة صورة ترويجية تجريبية' })
+    await expect(arabicPreview).toBeVisible()
+    const card = page.locator('.creative__variant')
+    const boxes = await arabicPreview.evaluate((image) => {
+      const img = image.getBoundingClientRect()
+      const card = image.closest('article').getBoundingClientRect()
+      const previews = image.closest('.creative__previews').getBoundingClientRect()
+      return { width: img.width, height: img.height, cardWidth: card.width, available: previews.width,
+        centerOffset: Math.abs(img.left + img.width / 2 - previews.left - previews.width / 2) }
+    })
+    expect(boxes.width / boxes.height).toBeCloseTo(9 / 16, 2)
+    expect(boxes.cardWidth - boxes.width).toBeLessThan(36)
+    expect(boxes.cardWidth).toBeLessThanOrEqual(boxes.available)
+    expect(boxes.centerOffset).toBeLessThan(2)
+    const reject = card.getByRole('button', { name: 'رفض', exact: true })
+    await reject.focus()
+    await expect(reject).toBeFocused()
+    await button(page, 'EN').click()
     await signOut(page)
     await expect(preview).toHaveCount(0)
   } catch (error) {
     console.error('Creative browser diagnostics', JSON.stringify({ uploadRequests, diagnostics }))
     throw error
   }
+})
+
+test('Arabic image queues only when the selected plan has Arabic copy', async ({ page }) => {
+  await signIn(page, 'creative-owner')
+  await selectBusiness(page)
+  await createCampaign(page, 'Synthetic approved Arabic copy')
+  const campaign = campaignPath(page)
+  const plans = campaign + '/creative-plans'
+  const headers = await tenantHeaders(page)
+  await button(page, 'Creative').click()
+  const savePlan = async () => {
+    const [saved] = await Promise.all([responseFor(page, 'POST', plans), button(page, 'Save creative plan').click()])
+    expect(saved.status()).toBe(201)
+    return saved.json()
+  }
+  const original = await savePlan()
+  expect(original.arabic_copy_source).toBeNull()
+  await page.getByLabel('Language', { exact: true }).selectOption('ar-EG')
+  await expect(button(page, 'Queue image')).toBeDisabled()
+  await expect(page.getByText('Save a new plan with an Arabic headline and description', { exact: false })).toBeVisible()
+  await page.getByLabel('Language', { exact: true }).selectOption('en')
+  await expect(button(page, 'Queue image')).toBeEnabled()
+
+  const generation = await page.request.post(campaign + '/generate-text', { headers, data: {} })
+  expect(generation.status()).toBe(201)
+  const arabic = (await generation.json()).contents.find((item) => item.language === 'arabic')
+  const review = await page.request.patch('/api/v1/contents/' + arabic.id, { headers, data: { review_status: 'approved' } })
+  expect(review.status()).toBe(200)
+  const localized = await savePlan()
+  expect(localized.arabic_copy_source).toBe('approved')
+  await page.getByLabel('Language', { exact: true }).selectOption('ar-EG')
+  await expect(page.getByText('This plan uses owner-approved Arabic campaign text.')).toBeVisible()
+  await expect(button(page, 'Queue image')).toBeEnabled()
+  await page.getByLabel('Plan revision').selectOption(original.id)
+  await expect(button(page, 'Queue image')).toBeDisabled()
 })
 
 test('marketing CRUD, bilingual generation, review and history persist across reload', async ({ page }) => {

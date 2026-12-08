@@ -696,13 +696,33 @@ button {
   flex-wrap: wrap;
 }
 
+.creative__copy {
+  padding: 0;
+  min-inline-size: 0;
+  border: 0;
+}
+
+.creative__previews {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 1rem;
+}
+
 .creative__variant {
+  --preview-height: min(54svh, 26rem);
+  --preview-width: var(--preview-height);
+  inline-size: min(100%, calc(var(--preview-width) + 2rem));
   padding: 1rem;
 }
 
+.creative__variant[data-ratio="9:16"] { --preview-width: calc(var(--preview-height) * .5625); }
+.creative__variant[data-ratio="16:9"] { --preview-width: calc(var(--preview-height) * 1.7778); }
+
 .creative__variant img {
   display: block;
-  max-inline-size: 100%;
-  max-block-size: 26rem;
-  object-fit: contain;
+  inline-size: 100%;
+  block-size: auto;
+  margin-inline: auto;
 }

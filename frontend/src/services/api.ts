@@ -1,7 +1,7 @@
 import type {
   AccountConfirmation, AccountRequest, Business, Campaign, CampaignCreate, CampaignUpdate,
   ContentUpdate, GeneratedContent, SavedTextGeneration, Session, TextGenerationRequest,
-  CreativeAsset, CreativeDecision, CreativeJob, CreativeJobInput, CreativePlan, CreativeVariant,
+  CreativeAsset, CreativeDecision, CreativeJob, CreativeJobInput, CreativePlan, CreativePlanInput, CreativeVariant,
 } from '../types/api'
 
 const v1 = '/api/v1'
@@ -133,8 +133,8 @@ export function sessionApi(access: SessionAccess) {
             jobs: (signal?: AbortSignal) => scoped<CreativeJob[]>(`${base}-jobs`, { signal }),
             assets: (signal?: AbortSignal) => scoped<CreativeAsset[]>(`${base}-assets`, { signal }),
             variants: (signal?: AbortSignal) => scoped<CreativeVariant[]>(`${base}-variants`, { signal }),
-            plan: (theme: CreativePlan['theme'], signal: AbortSignal) =>
-              scoped<CreativePlan>(`${base}-plans`, { ...json('POST', { theme }), signal }),
+            plan: (data: CreativePlanInput, signal: AbortSignal) =>
+              scoped<CreativePlan>(`${base}-plans`, { ...json('POST', data), signal }),
             queue: (data: CreativeJobInput, key: string, signal: AbortSignal) =>
               scoped<CreativeJob>(`${base}-jobs`, { ...json('POST', data, { 'Idempotency-Key': key }), signal }),
             cancel: (job: string, signal: AbortSignal) =>

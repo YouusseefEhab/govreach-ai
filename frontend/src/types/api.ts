@@ -140,7 +140,16 @@ export type CreativeLocale = 'en' | 'ar-EG'
 export type CreativeRatio = '1:1' | '9:16' | '16:9'
 export type CreativeState = 'queued' | 'running' | 'completed' | 'failed' | 'canceled' | 'ambiguous'
 export type CreativeDecision = 'approved' | 'rejected'
-export interface CreativePlan { id: string; revision: number; theme: 'blue' | 'amber' }
+export interface CreativePlanInput {
+  theme: 'blue' | 'amber'
+  arabic_copy?: { headline: string; description: string }
+}
+export interface CreativePlan {
+  id: string
+  revision: number
+  theme: CreativePlanInput['theme']
+  arabic_copy_source: 'approved' | 'editor' | null
+}
 export interface CreativeJobInput {
   plan_id: string
   locale: CreativeLocale
