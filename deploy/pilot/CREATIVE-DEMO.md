@@ -11,18 +11,29 @@ the API and worker. On Linux, use a directory owned by that account with mode
 `0700`. Use a local filesystem that supports atomic hard-link creation.
 Do not use the developer database for this procedure.
 
-From `backend`, configure both the API and worker process environments.
-Set `DATABASE_URL` explicitly to the verified disposable database and reuse
-the existing loopback HTTPS configuration. Keep the values out of Git.
+From `backend`, configure the API and worker with the same environment.
+Set `DATABASE_URL` explicitly to your dedicated `marketpilot_creative_demo`
+database using `postgresql+psycopg` on `127.0.0.1:5432` with an explicit
+database user and no query parameters. Verify the database name before
+running Alembic. Keep connection credentials out of Git.
 
 ```powershell
+$env:APP_ENV = 'development'
+$env:AUTH_TRUSTED_ORIGIN = 'https://127.0.0.1:8443'
 $env:CREATIVE_DEMO_ENABLED = 'true'
 $env:CREATIVE_STORAGE_ROOT = '<private-directory-outside-the-repository>'
 $env:AUTH_REGISTRATION_ENABLED = 'false'
 $env:GEMINI_API_KEY = ''
 python -m alembic upgrade head
+python -m scripts.provision_creative_demo_owner
 python -m app.creative_worker
 ```
+
+The provisioning command is for synthetic development only. It requires
+closed registration, disabled SMTP, and the current schema. It prompts for
+an email and a hidden passphrase of at least 16 characters, creates a verified
+local account, and refuses an existing account without changing it.
+Sign in with the values you entered, then create a demo business in the UI.
 
 The worker checks the exact schema revision and recovery hold. Start the
 existing HTTPS API and Vite development servers with the same database and
