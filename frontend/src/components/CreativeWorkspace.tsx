@@ -3,8 +3,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useBusiness, useTenant } from '../hooks/useBusiness'
 import { useLanguage } from '../hooks/useLanguage'
 import { ApiError } from '../services/api'
-import type { Campaign, CreativeJobInput, CreativeLocale, CreativePlan, CreativeRatio } from '../types/api'
+import type { Campaign, CreativeJobInput, CreativeLocale, CreativePlan, CreativeRatio, CreativeReviewEvent, CreativeVariant } from '../types/api'
 import ApiNotice from './ApiNotice'
+import { CreativeComparison, CreativeInspector, CreativePreview } from './CreativeReview'
 
 export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) {
   const { api, canEdit, isOwner } = useTenant()
@@ -39,6 +40,10 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
   const [asset, selectAsset] = useState('')
   const [video, setVideo] = useState(false)
   const [duration, setDuration] = useState('6')
+  const [inspected, inspect] = useState('')
+  const [revision, setRevision] = useState<CreativeReviewEvent | null>(null)
+  const planSelector = useRef<HTMLSelectElement>(null)
+  const inspectionTrigger = useRef<HTMLButtonElement | null>(null)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<{ cause: unknown; fallback?: string } | null>(null)
   const controller = useRef<AbortController | null>(null)
@@ -49,7 +54,7 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
   }, [refreshMemberships])
 
   async function action(execute: (signal: AbortSignal) => Promise<unknown>, validationMessage?: string) {
-    if (controller.current) return
+    if (controller.current) return false
     const current = new AbortController()
     controller.current = current
     setPending(true)
@@ -60,11 +65,16 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
         await qc.cancelQueries({ queryKey: query })
         await qc.invalidateQueries({ queryKey: query })
       }
+      return !current.signal.aborted
     } catch (failure) {
-      if (!current.signal.aborted) setError({
-        cause: failure,
-        fallback: failure instanceof ApiError && failure.status === 422 ? validationMessage : undefined,
-      })
+      if (!current.signal.aborted) {
+        setError({
+          cause: failure,
+          fallback: failure instanceof ApiError && failure.status === 422 ? validationMessage : undefined,
+        })
+        if (failure instanceof ApiError && failure.status === 409) await qc.invalidateQueries({ queryKey: query })
+      }
+      return false
     } finally {
       if (!current.signal.aborted) setPending(false)
       if (controller.current === current) controller.current = null
@@ -77,6 +87,15 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
       await send(retryKey.current.key, signal)
       retryKey.current = null
     })
+  }
+
+  function reuseSettings(version: CreativeVariant) {
+    selectPlan(version.plan_id)
+    setLocale(version.locale)
+    setRatio(version.ratio)
+    setVideo(version.duration_seconds != null)
+    setDuration(String(version.duration_seconds ?? 6))
+    selectAsset('')
   }
 
   if (plans.isPending) return <p role="status">{t('common.loading')}</p>
@@ -161,6 +180,12 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
               })
             }} /></label>
           </div>
+          {revision && <div className="creative__review-item stack">
+            <p role="status">{t('creative.revisionQueuedHelp')}</p>
+            <p className="creative__review-reason" dir="auto">{revision.reason}</p>
+            <button type="button" className="btn btn-ghost btn-sm" disabled={pending}
+              onClick={() => setRevision(null)}>{t('creative.clearRevision')}</button>
+          </div>}
           <form className="row" onSubmit={(event) => {
             event.preventDefault()
             if (!planDetails || arabicMissing || englishVideoMissing) return
@@ -168,14 +193,19 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
             const data: CreativeJobInput = {
               plan_id: planDetails.id, locale, ratio, ...(reference && { input_asset_id: reference }),
               ...(renderVideo && { duration_seconds: videoDuration }),
+              ...(revision && { revision_request_id: revision.id }),
             }
-            queueOrRetry(JSON.stringify(data), (key, signal) => endpoints.queue(data, key, signal))
+            queueOrRetry(JSON.stringify(data), async (key, signal) => {
+              await endpoints.queue(data, key, signal)
+              if (!signal.aborted) setRevision(null)
+            })
           }}>
-            <label>{t('creative.plan')} <select className="select" value={plan ?? ''} onChange={(event) => selectPlan(event.target.value)}>
-              {!plan && <option value="">{t('creative.noPlan')}</option>}
+            <label>{t('creative.plan')} <select ref={planSelector} className="select" value={planDetails?.id ?? ''}
+              onChange={(event) => selectPlan(event.target.value)}>
+              {!planDetails && <option value="">{t('creative.noPlan')}</option>}
               {plans.data?.map((item) => <option key={item.id} value={item.id}>{item.revision}</option>)}
             </select></label>
-            {videoEnabled && <label>{t('creative.format')} <select className="select" value={renderVideo ? 'video' : 'image'}
+            {videoEnabled && <label>{t('creative.format')} <select className="select" disabled={!!revision} value={renderVideo ? 'video' : 'image'}
               onChange={(event) => setVideo(event.target.value === 'video')}>
               <option value="image">{t('creative.image')}</option>
               <option value="video">{t('creative.video')}</option>
@@ -193,7 +223,8 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
               <option value="">{t('creative.noReference')}</option>
               {inputs.map((item, index) => <option key={item.id} value={item.id}>{index + 1} · {item.width} × {item.height}</option>)}
             </select></label>
-            <button type="submit" className="btn btn-gold" disabled={!planDetails || arabicMissing || englishVideoMissing || pending}
+            <button type="submit" className="btn btn-gold" disabled={!planDetails || arabicMissing || englishVideoMissing || pending
+              || (!!revision && video && !videoEnabled)}
               aria-describedby={arabicMissing && planDetails ? 'creative-arabic-missing' : englishVideoMissing ? 'creative-english-missing' : undefined}
             >{t(renderVideo ? 'creative.queueVideo' : 'creative.queue')}</button>
           </form>
@@ -233,38 +264,46 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
         </ul>
         <div className="creative__previews">
           {variants.data?.map((item) => {
-            const media = mediaById.get(item.asset_id)
-            const job = jobs.data?.find((entry) => entry.id === item.job_id)
             return <article className="card creative__variant" key={item.id} data-ratio={item.ratio}>
-              {media?.mime_type === 'video/mp4' && (
-                <video src={endpoints.preview(item.asset_id)} aria-label={t('creative.videoPreview')} controls playsInline
-                  preload="metadata" width={media.width} height={media.height} />
-              )}
-              {media?.mime_type === 'image/png' && (
-                <img src={endpoints.preview(item.asset_id)} alt={t('creative.preview')} loading="lazy"
-                  width={media.width} height={media.height} />
-              )}
+              <CreativePreview variant={item} preview={endpoints.preview} />
               <p>{t(`creative.${item.review_status}`)} · <bdi>{item.locale} / {item.ratio}</bdi></p>
+              {item.source_variant_id && <p className="muted">{t('creative.revisionOf')} <bdi>{item.source_variant_id.slice(0, 8)}</bdi></p>}
               <div className="row">
-                {isOwner && media && (['approved', 'rejected'] as const).map((decision) => (
-                  <button key={decision} type="button" className="btn btn-ghost btn-sm" disabled={pending || item.review_status === decision}
+                <button type="button" className="btn btn-ghost btn-sm" aria-expanded={inspected === item.id}
+                  aria-controls={inspected === item.id ? `creative-inspection-${item.id}` : undefined}
+                  onClick={(event) => {
+                    inspectionTrigger.current = event.currentTarget
+                    inspect(inspected === item.id ? '' : item.id)
+                  }}>{t('creative.inspect')}</button>
+                {isOwner && item.media_available && (['approved', 'rejected'] as const).map((decision) => (
+                  <button key={decision} type="button" className="btn btn-ghost btn-sm"
+                    disabled={pending || item.review_status === decision || item.review_status === 'approved'}
                     onClick={() => void action((signal) => endpoints.review(item, decision, signal))}
                   >{t(decision === 'approved' ? 'det.approve' : 'det.reject')}</button>
                 ))}
-                {canEdit && job && (
+                {canEdit && (
                   <button type="button" className="btn btn-ghost btn-sm" disabled={pending} onClick={() => {
-                    selectPlan(job.plan_id)
-                    setLocale(job.locale)
-                    setRatio(job.ratio)
-                    setVideo(job.duration_seconds != null)
-                    setDuration(String(job.duration_seconds ?? 6))
-                    selectAsset('')
+                    setRevision(null)
+                    reuseSettings(item)
                   }}>{t('creative.useSettings')}</button>
                 )}
               </div>
             </article>
           })}
         </div>
+        {inspected && <CreativeInspector key={inspected} campaignId={campaign.id} variantId={inspected}
+          endpoints={endpoints} canEdit={canEdit} isOwner={isOwner} pending={pending} onClose={() => {
+            inspect('')
+            inspectionTrigger.current?.focus()
+          }}
+          onRequest={(item, reason) => action((signal) => endpoints.review(item, 'changes_requested', signal, reason), 'creative.invalidReason')}
+          onPrepare={(item, event) => {
+            reuseSettings(item)
+            setRevision(event)
+            planSelector.current?.focus()
+          }} />}
+        {(variants.data?.length ?? 0) > 1 && <CreativeComparison campaignId={campaign.id} variants={variants.data ?? []}
+          endpoints={endpoints} />}
       </div>
     </section>
   )

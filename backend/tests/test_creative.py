@@ -23,7 +23,7 @@ from app.creative_storage import LocalAssetStore, StorageError
 from app.creative_video import Video, VideoExecutionUncertain
 from app.main import app
 from app.models import AuthSession, Campaign, Membership, SecurityAuditEvent
-from app.models.creative import job_inputs, jobs, objects, plans, reservations, variants
+from app.models.creative import job_inputs, jobs, objects, plans, reservations, reviews, revision_links, variants
 from app.services import auth, creative
 from scripts.creative_manifest import build_manifest, orphaned_keys, verify_manifest
 from scripts.diagnostic_auth import DIAGNOSTIC_ORIGIN
@@ -45,9 +45,11 @@ def test_engine(request):
     command.upgrade(config, "b7e4c92af016")
     with Session(engine) as db, db.begin():
         db.add_all(Campaign(title=f"Legacy quarantine {number}", objective="Unassigned") for number in range(3))
-    command.upgrade(config, "head")
+    target = getattr(request, "param", "head")
+    command.upgrade(config, target)
     with engine.connect() as connection:
-        assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
+        if target == "head":
+            assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
         assert connection.scalars(select(Campaign.business_id).where(Campaign.title.like("Legacy quarantine %"))).all() == [
             None, None, None,
         ]
@@ -99,7 +101,121 @@ class FixtureVideo:
         return Video(self.data, 396, 704, 6000, 15, "h264")
 
 
-def test_video_private_ranges_review_and_digest_restore(client, test_engine, store, video_plan, tmp_path):
+@pytest.mark.parametrize("test_engine", ["2ce1d2470fb9"], indirect=True)
+def test_review_history_migrates_the_last_decision_without_changing_approved_media(request, client, test_engine, store):
+    path, options = create_plan(client)
+    assert queue(client, path, options).status_code == 202
+    assert creative.process_one(test_engine, store)
+    with test_engine.begin() as connection:
+        ident = connection.scalar(select(variants.c.id))
+        actor = connection.scalar(select(jobs.c.actor_id))
+        connection.execute(variants.update().values(
+            review_status="approved", review_version=4, reviewed_by=actor, reviewed_at=auth.utc_now(),
+        ))
+        digest = connection.scalar(select(objects.c.digest))
+    fixture = "postgres_migration_db" if request.config.getoption("--postgres-integration") else "migration_db"
+    config, _ = request.getfixturevalue(fixture)
+    command.upgrade(config, "head")
+    with test_engine.connect() as connection:
+        assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
+        assert connection.scalar(select(objects.c.digest)) == digest
+    base = f"{path}-variants/{ident}"
+    assert client.get(base).json()["review_status"] == "approved"
+    [event] = client.get(base + "/history").json()
+    assert (event["version"], event["decision"], event["actor_id"], event["historical"]) == (4, "approved", str(actor), True)
+
+
+def test_owner_revision_creates_a_new_version_and_scoped_comparison(client, test_engine, store):
+    path, options = create_plan(client)
+    scope_business = client.headers["X-Business-ID"]
+    assert queue(client, path, options).status_code == 202
+    assert creative.process_one(test_engine, store)
+    [original] = client.get(path + "-variants").json()
+    base = path + f"-variants/{original['id']}"
+    media = f"/api/v1/businesses/{scope_business}/creative-assets/{original['asset_id']}/media"
+    before = client.get(media).content
+    assert client.patch(base + "/review", json={"decision": "approved", "expected_version": 0}).status_code == 200
+    req = {"decision": "changes_requested", "expected_version": 1, "reason": "  استخدم لقطة Cairo 24 أوضح. "}
+    for bad in ({**req, "reason": "  "}, {**req, "reason": "A" * 501}, {**req, "reason": "Bearer " + "demo1" * 5}):
+        result = client.patch(base + "/review", json=bad)
+        assert result.status_code == 422
+        if bad["reason"].startswith("Bearer"):
+            assert bad["reason"] not in result.text
+    assert client.patch(base + "/review", json=req, headers={"X-CSRF-Token": "invalid"}).status_code == 403
+    with test_engine.begin() as connection:
+        connection.execute(Membership.__table__.update().values(role="editor"))
+    assert client.patch(base + "/review", json=req).status_code == 403
+    with test_engine.begin() as connection:
+        connection.execute(Membership.__table__.update().values(role="owner"))
+
+    accepted = client.patch(base + "/review", json=req)
+    assert (accepted.status_code, accepted.json()["review_status"], accepted.json()["review_version"]) == (200, "approved", 2)
+    assert client.patch(base + "/review", json=req).status_code == 409
+    assert client.patch(base + "/review", json={"decision": "rejected", "expected_version": 2}).status_code == 409
+    request, approval = client.get(base + "/history").json()
+    assert request["reason"] == req["reason"].strip()
+    assert (request["decision"], approval["decision"]) == ("changes_requested", "approved")
+    assert request["actor_id"] == approval["actor_id"] and request["created_at"] >= approval["created_at"]
+    assert client.get(base + "/history", params={"before_version": 2, "limit": 1}).json() == [approval]
+    assert queue(client, path, {**options, "revision_request_id": approval["id"]}).status_code == 422
+    assert queue(client, path, {**options, "revision_request_id": uuid4().hex}).status_code == 404
+
+    second_plan = client.post(path + "-plans", json={"theme": "amber", "arabic_copy": ARABIC_COPY}).json()
+    revised = {"plan_id": second_plan["id"], "ratio": "16:9", "locale": "ar-EG", "revision_request_id": request["id"]}
+    key = uuid4()
+    admitted = queue(client, path, revised, key)
+    assert admitted.status_code == 202
+    assert queue(client, path, revised, key).json() == admitted.json()
+    assert creative.process_one(test_engine, store)
+    new, old = client.get(path + "-variants").json()
+    assert (new["review_status"], old["review_status"]) == ("draft", "approved")
+    assert new["source_variant_id"] == old["id"] and new["revision_request_id"] == request["id"]
+    assert client.get(media).content == before
+    params = {"left": old["id"], "right": new["id"]}
+    comparison = client.get(path + "-compare", params=params)
+    assert comparison.status_code == 200
+    assert comparison.headers["cache-control"] == "no-store"
+    assert {"locale", "ratio", "plan_revision", "review_status", "rendered_media"} <= set(comparison.json()["changes"])
+    assert "digest" not in comparison.text and "objective" not in comparison.text
+    other_campaign, other_options = create_plan(client)
+    assert queue(client, other_campaign, {**other_options, "revision_request_id": request["id"]}).status_code == 404
+    assert client.get(other_campaign + "-compare", params=params).status_code == 404
+    other_business = client.post("/api/v1/businesses", json={"display_name": "Other workspace"}).json()["id"]
+    other_headers = {"X-Business-ID": other_business}
+    assert client.get(path + "-compare", params=params, headers=other_headers).status_code == 404
+    assert client.get(base + "/history", headers=other_headers).status_code == 404
+    new_route = f"{path}-variants/{new['id']}"
+    assert client.patch(new_route + "/review", json={"decision": "rejected", "expected_version": 0}).json()["review_status"] == "rejected"
+    assert client.get(new_route + "/history").json()[0]["decision"] == "rejected"
+    assert client.get(base).json()["review_status"] == "approved"
+    with test_engine.connect() as connection:
+        assert connection.scalar(select(revision_links.c.review_id)) == UUID(request["id"])
+        assert len(connection.execute(select(reviews)).all()) == 3
+        assert "creative_changes_requested" in connection.scalars(select(SecurityAuditEvent.action)).all()
+    assert client.delete(path.removesuffix("/creative")).status_code == 204
+    with test_engine.connect() as connection:
+        assert connection.execute(select(reviews)).first() is None
+        assert connection.execute(select(revision_links)).first() is None
+
+
+def test_two_owner_review_writes_with_same_version_have_one_winner(client, test_engine, store):
+    path, options = create_plan(client)
+    assert queue(client, path, options).status_code == 202
+    assert creative.process_one(test_engine, store)
+    [variant] = client.get(path + "-variants").json()
+    route = f"{path}-variants/{variant['id']}"
+    payload = {"decision": "changes_requested", "expected_version": 0, "reason": "Show the box from the front."}
+    if test_engine.dialect.name == "postgresql":
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            submitted = [threads.submit(client.patch, route + "/review", json=payload) for _ in range(2)]
+            responses = [future.result(timeout=8) for future in submitted]
+    else:
+        responses = [client.patch(route + "/review", json=payload) for _ in range(2)]
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    assert len(client.get(route + "/history").json()) == 1
+
+
+def test_video_private_ranges_review_and_digest_restore(client, test_engine, store, video_plan, tmp_path, monkeypatch):
     path, options = video_plan
     denied = queue(client, path, {**options, "locale": "en"})
     assert denied.status_code == 422
@@ -120,6 +236,12 @@ def test_video_private_ranges_review_and_digest_restore(client, test_engine, sto
     fake = FixtureVideo()
     assert creative.process_one(test_engine, store, video_provider=fake)
     [variant] = client.get(path + "-variants").json()
+    detail = client.get(f"{path}-variants/{variant['id']}").json()
+    assert [(scene["number"], scene["start_ms"], scene["duration_ms"]) for scene in detail["scenes"]] == [(1, 0, 3000), (2, 3000, 3000)]
+    assert all((scene["headline"], scene["caption"]) == (ARABIC_COPY["headline"], ARABIC_COPY["description"])
+               for scene in detail["scenes"])
+    assert detail["scenes"][0]["reference_asset_id"] is None
+    assert detail["scenes"][1]["reference_asset_id"] == upload.json()["id"] and detail["scenes"][1]["reference_available"]
     metadata = next(asset for asset in client.get(path + "-assets").json() if asset["id"] == variant["asset_id"])
     assert (metadata["mime_type"], metadata["duration_ms"], metadata["width"], metadata["height"],
             metadata["fps"], metadata["codec"], metadata["video_reference"]) == ("video/mp4", 6000, 396, 704, 15, "h264", False)
@@ -165,6 +287,15 @@ def test_video_private_ranges_review_and_digest_restore(client, test_engine, sto
     restored._path(UUID(video_entry["id"]), ".png").write_bytes(b"damaged video")
     with pytest.raises(StorageError):
         verify_manifest(rows, restored, manifest)
+    with test_engine.begin() as connection:
+        connection.execute(objects.update().where(objects.c.id == UUID(video_entry["id"])).values(state="unverified"))
+    missing = client.get(f"{path}-variants/{variant['id']}")
+    assert missing.status_code == 200 and not missing.json()["media_available"]
+    assert client.get(preview, headers={"Range": "bytes=0-7"}).status_code == 404
+    assert client.get(f"{path}-variants/{variant['id']}/history").json()[0]["decision"] == "approved"
+    now = auth.utc_now()
+    monkeypatch.setattr(auth, "utc_now", lambda: now + timedelta(hours=13))
+    assert client.get(preview, headers={"Range": "bytes=0-7"}).status_code == 401
 
 
 def test_english_storyboard_uses_frozen_reviewed_copy_and_approved_image(client, test_engine, store, video_plan, provider):

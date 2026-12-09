@@ -140,6 +140,7 @@ export type CreativeLocale = 'en' | 'ar-EG'
 export type CreativeRatio = '1:1' | '9:16' | '16:9'
 export type CreativeState = 'queued' | 'running' | 'completed' | 'failed' | 'canceled' | 'ambiguous'
 export type CreativeDecision = 'approved' | 'rejected'
+export type CreativeReviewDecision = CreativeDecision | 'changes_requested'
 export interface CreativePlanInput {
   theme: 'blue' | 'amber'
   arabic_copy?: { headline: string; description: string }
@@ -159,6 +160,7 @@ export interface CreativeJobInput {
   ratio: CreativeRatio
   input_asset_id?: string
   duration_seconds?: number
+  revision_request_id?: string
 }
 export interface CreativeJob extends Omit<CreativeJobInput, 'input_asset_id' | 'duration_seconds'> {
   id: string
@@ -184,4 +186,46 @@ export interface CreativeVariant {
   review_version: number
   locale: CreativeLocale
   ratio: CreativeRatio
+  created_at: string
+  plan_id: string
+  plan_revision: number
+  mime_type: CreativeAsset['mime_type']
+  width: number
+  height: number
+  duration_seconds: number | null
+  duration_ms: number | null
+  media_available: boolean
+  revision_request_id: string | null
+  source_variant_id: string | null
+}
+export interface CreativeScene {
+  number: number
+  start_ms: number
+  duration_ms: number
+  theme: CreativePlan['theme']
+  headline: string
+  caption: string
+  reference_asset_id: string | null
+  reference_available: boolean
+}
+export interface CreativeVariantDetail extends CreativeVariant {
+  headline: string | null
+  caption: string | null
+  theme: CreativePlan['theme']
+  scenes: CreativeScene[]
+}
+export interface CreativeComparison {
+  left: CreativeVariantDetail
+  right: CreativeVariantDetail
+  changes: string[]
+}
+export interface CreativeReviewEvent {
+  id: string
+  variant_id: string
+  actor_id: string
+  version: number
+  decision: CreativeReviewDecision
+  reason: string | null
+  historical: boolean
+  created_at: string
 }

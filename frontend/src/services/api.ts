@@ -1,7 +1,8 @@
 import type {
   AccountConfirmation, AccountRequest, Business, Campaign, CampaignCreate, CampaignUpdate,
   ContentUpdate, GeneratedContent, SavedTextGeneration, Session, TextGenerationRequest,
-  CreativeAsset, CreativeDecision, CreativeJob, CreativeJobInput, CreativePlan, CreativePlanInput, CreativeVariant,
+  CreativeAsset, CreativeComparison, CreativeJob, CreativeJobInput, CreativePlan, CreativePlanInput,
+  CreativeReviewDecision, CreativeReviewEvent, CreativeVariant, CreativeVariantDetail,
 } from '../types/api'
 
 const v1 = '/api/v1'
@@ -133,6 +134,12 @@ export function sessionApi(access: SessionAccess) {
             jobs: (signal?: AbortSignal) => scoped<CreativeJob[]>(`${base}-jobs`, { signal }),
             assets: (signal?: AbortSignal) => scoped<CreativeAsset[]>(`${base}-assets`, { signal }),
             variants: (signal?: AbortSignal) => scoped<CreativeVariant[]>(`${base}-variants`, { signal }),
+            variant: (id: string, signal?: AbortSignal) =>
+              scoped<CreativeVariantDetail>(`${base}-variants/${encodeURIComponent(id)}`, { signal }),
+            reviewHistory: (id: string, before?: number, signal?: AbortSignal) =>
+              scoped<CreativeReviewEvent[]>(`${base}-variants/${encodeURIComponent(id)}/history${before === undefined ? '' : `?before_version=${before}`}`, { signal }),
+            compare: (left: string, right: string, signal?: AbortSignal) =>
+              scoped<CreativeComparison>(`${base}-compare?${new URLSearchParams({ left, right })}`, { signal }),
             plan: (data: CreativePlanInput, signal: AbortSignal) =>
               scoped<CreativePlan>(`${base}-plans`, { ...json('POST', data), signal }),
             queue: (data: CreativeJobInput, key: string, signal: AbortSignal) =>
@@ -145,9 +152,9 @@ export function sessionApi(access: SessionAccess) {
               scoped<CreativeAsset>(`${base}-uploads`, { method: 'POST', headers: { 'Content-Type': file.type }, body: file, signal }),
             deleteAsset: (asset: string, signal: AbortSignal) =>
               scoped<void>(`${base}-assets/${encodeURIComponent(asset)}`, { method: 'DELETE', signal }),
-            review: (variant: CreativeVariant, decision: CreativeDecision, signal: AbortSignal) =>
+            review: (variant: CreativeVariant, decision: CreativeReviewDecision, signal: AbortSignal, reason?: string) =>
               scoped<Pick<CreativeVariant, 'id' | 'review_status' | 'review_version'>>(`${base}-variants/${variant.id}/review`, {
-                ...json('PATCH', { decision, expected_version: variant.review_version }), signal,
+                ...json('PATCH', { decision, expected_version: variant.review_version, ...(reason !== undefined && { reason }) }), signal,
               }),
             preview: (asset: string) => `${v1}/businesses/${encodeURIComponent(businessId)}/creative-assets/${encodeURIComponent(asset)}/media`,
           }

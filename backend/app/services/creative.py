@@ -19,7 +19,7 @@ from app.core.recovery_guard import require_released_database
 from app.creative_media import REFERENCE_MAX_BYTES, InvalidImage, arabic_copy_available, normalize, validate_arabic_copy, validate_copy
 from app.creative_storage import AssetStore, StorageError
 from app.creative_video import DockerSandbox, InvalidVideo, TemplateVideoProvider, VideoExecutionUncertain, VideoProvider
-from app.models.creative import assets, job_inputs, jobs, objects, plans, quota, reservations, variants
+from app.models.creative import assets, job_inputs, jobs, objects, plans, quota, reservations, reviews, revision_links, variants
 from app.providers.text import GenerationError
 from app.repositories.campaign import get_campaign_for_update
 from app.repositories.generated_content import recent_approved_contents
@@ -185,9 +185,12 @@ def admit(db, tenant, campaign, options, key, *, retry_of=None):
     languages = {"both": {"en", "ar-EG"}, "arabic": {"ar-EG"}, "english": {"en"}}
     if options.locale not in languages.get(plan["snapshot"]["locale"], set()):
         raise HTTPException(422, "Creative locale is not enabled for this plan")
+    excluded = {"duration_seconds"} if not video else set()
+    if options.revision_request_id is None:
+        excluded.add("revision_request_id")
     fingerprint = sha256(json.dumps(
-        [campaign.id, options.model_dump(mode="json", exclude={"duration_seconds"} if not video else None),
-         str(retry_of) if retry_of else None], sort_keys=True,
+        [campaign.id, options.model_dump(mode="json", exclude=excluded), str(retry_of) if retry_of else None],
+        sort_keys=True,
     ).encode()).hexdigest()
     gate(db, video=video)
     auth.recheck_locked_session(db, tenant.user_id, tenant.session_id)
@@ -204,6 +207,14 @@ def admit(db, tenant, campaign, options, key, *, retry_of=None):
     if video and options.locale == "en" and "video_english_copy" not in plan["snapshot"]:
         raise HTTPException(422, "Save a new plan with owner-reviewed English video copy or approve suitable English campaign text")
     scope = (tenant.business_id, campaign.id)
+    if options.revision_request_id is not None:
+        event = row(db, reviews, *scope, options.revision_request_id)
+        if event["decision"] != "changes_requested":
+            raise HTTPException(422, "Select a creative revision request")
+        original = row(db, variants, *scope, event["variant_id"])
+        original_job = row(db, jobs, *scope, original["job_id"])
+        if video != (original_job["duration_seconds"] is not None):
+            raise HTTPException(422, "A creative revision must use the original media format")
     source = None
     if options.input_asset_id is not None:
         source = _image_source(db, scope, options.input_asset_id, video=video)
@@ -217,6 +228,10 @@ def admit(db, tenant, campaign, options, key, *, retry_of=None):
         locale=options.locale, ratio=options.ratio, duration_seconds=duration,
         state="queued", created_at=now, retry_of=retry_of,
     ).returning(jobs)).mappings().one()
+    if options.revision_request_id is not None:
+        db.execute(revision_links.insert().values(
+            business_id=tenant.business_id, campaign_id=campaign.id, job_id=ident, review_id=options.revision_request_id,
+        ))
     if options.input_asset_id:
         db.execute(job_inputs.insert().values(
             business_id=tenant.business_id, campaign_id=campaign.id, job_id=ident, asset_id=options.input_asset_id,

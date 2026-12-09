@@ -14,7 +14,7 @@ unverified required control as **NO-GO**.
 | --- | --- |
 | Candidate | Reviewed, clean full commit SHA and immutable image digests built from the same SHA. Check provenance for every image. |
 | Hosted CI | Successful checks for that exact SHA, including security scanner, dependency audit, PostgreSQL and HTTPS browser. Satisfy branch protection and review any advisory warnings. |
-| Database and rollout | Dedicated PostgreSQL 16 database, exact revision `2ce1d2470fb9`, validated role grants and no recovery hold. Compare an internal readiness result with independently inspected identity and schema. |
+| Database and rollout | Dedicated PostgreSQL 16 database, exact revision `4d3b0b857a12`, validated role grants and no recovery hold. Compare an internal readiness result with independently inspected identity and schema. |
 | Runtime environment | Pilot API, mail and migration profiles, explicit runtime roles, private operator access, registration disabled, and live Gemini disabled. Reject developer or generic startup profiles for pilot data. |
 | HTTPS and firewall | Correct private DNS, approved client access path, trusted certificate chain and hostname, recorded expiry and renewal ownership, HTTP and direct API/database access denied from client and external networks. Verify from allowed and denied hosts. |
 | Account recovery | Verify durable queue, bounded retry, encrypted envelopes and key custody. Rehearse account recovery and outage response with approved synthetic mailboxes. Obtain explicit approval before real delivery. |

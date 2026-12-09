@@ -48,7 +48,7 @@ shows the deterministic renderer's output.
 
 ## Short video
 
-Use a dedicated demo database upgraded to `2ce1d2470fb9` and a trusted local
+Use a dedicated demo database upgraded to `4d3b0b857a12` and a trusted local
 Linux Docker engine on AMD64. On Windows, use Docker Desktop in Linux
 container mode. The worker uses the local Desktop pipe on Windows and
 `/var/run/docker.sock` on Linux. Keep the API independent of Docker access.
@@ -107,6 +107,27 @@ For isolated tests, preload the same image and set
 `MARKETPILOT_TEST_VIDEO=1` on the PostgreSQL and HTTPS browser commands in
 the root README. Use `marketpilot_integration_test` on a disposable instance.
 CI exercises only local template media and fake text and mail.
+
+## Advanced review
+
+Open **Inspect version** on a completed draft. Video storyboard cards show
+the saved plan copy, palette, reference image and planned timing. Select a
+scene to seek the private video and capture a rendered still in the browser.
+The seek control pauses playback. The storyboard describes the saved plan.
+The video and captured stills show the encoded result.
+
+Choose two images or two videos in **Compare versions** to see the rendered
+previews and differences in saved copy, format settings, status and plan
+revision. A rendered-files difference indicates different sealed bytes.
+Generate a new version to change an approved output.
+
+Owners can **Request changes** with a private plain-text reason. Review
+history records the decision, actor and time. The latest pre-upgrade
+decision is marked as historical. Earlier decisions that were never recorded
+cannot be reconstructed. An editor or owner can **Prepare revision** from
+that request, adjust settings or save a new plan, and queue a separate draft
+under the usual quota. The source version and its approval are preserved.
+Campaign deletion retires the campaign catalog and its review history.
 
 `CREATIVE_LIMITS` accepts a JSON object overriding the defaults
 `user_daily=10`, `business_daily=30`, `global_daily=80`, `user_active=1`,

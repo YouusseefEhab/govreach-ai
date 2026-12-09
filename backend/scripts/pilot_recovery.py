@@ -30,7 +30,7 @@ TABLES = (
     "auth_sessions", "account_action_tokens", "account_mail_outbox", "auth_rate_limit_buckets",
     "generation_quota_state", "generation_reservations", "security_audit_events",
     "creative_plans", "creative_objects", "creative_assets", "creative_jobs", "creative_job_inputs",
-    "creative_variants", "creative_quota_state", "creative_reservations",
+    "creative_variants", "creative_review_events", "creative_revision_links", "creative_quota_state", "creative_reservations",
 )
 FOREIGN_KEYS = {
     ("memberships", "business_id", "businesses", "id", "r"),

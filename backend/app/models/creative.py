@@ -135,6 +135,31 @@ variants = table(
     sa.Index("ix_creative_variant_history", "business_id", "campaign_id", "created_at", "id"),
 )
 
+reviews = table(
+    "creative_review_events", *scope(), scoped_identity("creative_review_events"),
+    sa.Column("variant_id", sa.Uuid(), nullable=False),
+    sa.Column("actor_id", sa.Uuid(), sa.ForeignKey("users.id"), nullable=False),
+    sa.Column("version", sa.Integer(), nullable=False),
+    sa.Column("decision", sa.String(18), nullable=False),
+    sa.Column("reason", sa.String(500)),
+    sa.Column("historical", sa.Boolean(), nullable=False, server_default=sa.false()),
+    timestamp("created_at"), scoped_fk("variant_id", "creative_variants"),
+    sa.UniqueConstraint("variant_id", "version", name="uq_creative_review_event_version"),
+    sa.CheckConstraint(
+        "version >= 0 AND ((decision = 'changes_requested' AND reason IS NOT NULL AND length(reason) BETWEEN 1 AND 500)"
+        " OR (decision IN ('approved','rejected') AND reason IS NULL))",
+        name="ck_creative_review_event",
+    ),
+)
+
+revision_links = sa.Table(
+    "creative_revision_links", Base.metadata, *scope(),
+    sa.Column("job_id", sa.Uuid(), primary_key=True),
+    sa.Column("review_id", sa.Uuid(), nullable=False),
+    scoped_fk("job_id", "creative_jobs"), scoped_fk("review_id", "creative_review_events"),
+    sa.Index("ix_creative_revision_review", "review_id"),
+)
+
 quota = sa.Table(
     "creative_quota_state", Base.metadata, sa.Column("id", sa.SmallInteger(), primary_key=True, autoincrement=False),
     sa.Column("policy_digest", sa.String(64)),

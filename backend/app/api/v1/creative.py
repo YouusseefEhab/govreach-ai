@@ -3,6 +3,7 @@
 from datetime import datetime
 import re
 from typing import Annotated, Literal
+from unicodedata import category
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
@@ -14,9 +15,11 @@ from app.api.dependencies.tenant import TENANT_ERRORS, EditableCampaign, Private
 from app.core.config import settings
 from app.creative_media import ARABIC_DESCRIPTION_MAX, ARABIC_HEADLINE_MAX, InvalidImage, arabic_copy_available, synthetic_upload
 from app.creative_storage import MAX_BYTES, LocalAssetStore, StorageError
-from app.models.creative import assets, job_inputs, jobs, objects, plans, variants
+from app.models.creative import assets, job_inputs, jobs, objects, plans, reviews, revision_links, variants
+from app.providers.text import GenerationError
 from app.repositories.campaign import get_campaign_for_update
-from app.services import auth, creative, security_audit
+from app.services import auth, creative, creative_review, security_audit
+from app.services.provider_input import validate_provider_inputs
 from app.services.tenant import get_tenant, require_role
 
 
@@ -71,11 +74,13 @@ class ImageJobCreate(CreativeRequest):
     ratio: Literal["1:1", "9:16", "16:9"]
     input_asset_id: UUID | None = None
     duration_seconds: int | None = Field(default=None, ge=6, le=15, strict=True, description="Set to queue a synthetic video.")
+    revision_request_id: UUID | None = None
 
 
 class Review(CreativeRequest):
-    decision: Literal["approved", "rejected"]
+    decision: Literal["approved", "rejected", "changes_requested"]
     expected_version: int = Field(ge=0, le=2**31-2, strict=True)
+    reason: str | None = Field(default=None, max_length=500)
 
 
 class PlanRead(BaseModel):
@@ -125,6 +130,51 @@ class ReviewRead(BaseModel):
 class VariantRead(ReviewRead):
     locale: Literal["en", "ar-EG"]
     ratio: Literal["1:1", "9:16", "16:9"]
+    plan_id: UUID
+    plan_revision: int
+    duration_seconds: int | None
+    duration_ms: int | None
+    mime_type: Literal["image/png", "video/mp4"]
+    width: int
+    height: int
+    media_available: bool
+    revision_request_id: UUID | None
+    source_variant_id: UUID | None
+
+
+class SceneRead(BaseModel):
+    number: int
+    start_ms: int
+    duration_ms: int
+    theme: Literal["blue", "amber"]
+    headline: str
+    caption: str
+    reference_asset_id: UUID | None
+    reference_available: bool
+
+
+class VariantDetail(VariantRead):
+    headline: str | None
+    caption: str | None
+    theme: Literal["blue", "amber"]
+    scenes: list[SceneRead]
+
+
+class ComparisonRead(BaseModel):
+    left: VariantDetail
+    right: VariantDetail
+    changes: list[str]
+
+
+class ReviewEventRead(BaseModel):
+    id: UUID
+    variant_id: UUID
+    actor_id: UUID
+    version: int
+    decision: Literal["approved", "rejected", "changes_requested"]
+    reason: str | None
+    historical: bool
+    created_at: datetime
 
 
 def job_read(row):
@@ -217,8 +267,11 @@ def retry_job(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSessi
     if previous["state"] not in ("failed", "canceled"):
         raise HTTPException(409, "Creative job cannot be retried")
     source = db.scalar(select(job_inputs.c.asset_id).where(job_inputs.c.job_id == job_id))
+    request_id = db.scalar(select(revision_links.c.review_id).where(
+        *creative.scoped(revision_links, tenant.business_id, campaign.id), revision_links.c.job_id == job_id,
+    ))
     data = ImageJobCreate(plan_id=previous["plan_id"], locale=previous["locale"], ratio=previous["ratio"],
-                          input_asset_id=source, duration_seconds=previous["duration_seconds"])
+                          input_asset_id=source, duration_seconds=previous["duration_seconds"], revision_request_id=request_id)
     return job_read(creative.admit(db, tenant, campaign, data, key, retry_of=job_id))
 
 
@@ -302,10 +355,53 @@ def list_assets(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSess
 def list_variants(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSession, limit: Limit = 30,
                   skip: Annotated[int, Query(ge=0, le=10000)] = 0):
     marketing(campaign)
-    found = db.execute(select(variants, jobs.c.locale, jobs.c.ratio).join(jobs, jobs.c.id == variants.c.job_id).where(
-        *creative.scoped(variants, tenant.business_id, campaign.id),
-    ).order_by(variants.c.created_at.desc(), variants.c.id.desc()).offset(skip).limit(limit)).mappings()
-    return [variant_read(item) for item in found]
+    found = db.execute(creative_review.catalog(tenant.business_id, campaign.id)
+                       .order_by(variants.c.created_at.desc(), variants.c.id.desc()).offset(skip).limit(limit)).mappings()
+    return [creative_review.summary(item) for item in found]
+
+
+@router.get(campaign_url + "/creative-variants/{variant_id}", response_model=VariantDetail)
+def inspect_variant(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSession, variant_id: UUID):
+    marketing(campaign)
+    record = db.execute(creative_review.catalog(tenant.business_id, campaign.id)
+                        .where(variants.c.id == variant_id)).mappings().one_or_none()
+    if record is None:
+        raise HTTPException(404, "Creative version unavailable")
+    return creative_review.detail(db, record)
+
+
+@router.get(campaign_url + "/creative-compare", response_model=ComparisonRead)
+def compare_variants(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSession, left: UUID, right: UUID):
+    marketing(campaign)
+    return creative_review.compare(db, (tenant.business_id, campaign.id), left, right)
+
+
+@router.get(campaign_url + "/creative-variants/{variant_id}/history", response_model=list[ReviewEventRead])
+def review_history(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSession, variant_id: UUID,
+                   limit: Limit = 30, before_version: Annotated[int | None, Query(ge=0)] = None):
+    marketing(campaign)
+    creative.row(db, variants, tenant.business_id, campaign.id, variant_id)
+    query = select(reviews).where(
+        *creative.scoped(reviews, tenant.business_id, campaign.id), reviews.c.variant_id == variant_id,
+    )
+    if before_version is not None:
+        query = query.where(reviews.c.version < before_version)
+    return db.execute(query.order_by(reviews.c.version.desc()).limit(limit)).mappings().all()
+
+
+def _review_reason(data):
+    if data.decision != "changes_requested":
+        if data.reason is not None:
+            raise HTTPException(422, "Only a revision request accepts a reason")
+        return None
+    reason = (data.reason or "").strip()
+    if not reason or any(category(char) in {"Cc", "Cf", "Cs"} and char not in "\n\t" for char in reason):
+        raise HTTPException(422, "Enter a revision reason using plain text")
+    try:
+        validate_provider_inputs({"reason": reason})
+    except GenerationError:
+        raise HTTPException(422, "Remove credential-like text from the revision reason") from None
+    return reason
 
 
 @router.patch(campaign_url + "/creative-variants/{variant_id}/review", response_model=ReviewRead)
@@ -315,20 +411,35 @@ def review_variant(campaign: EditableCampaign, tenant: WriteTenant, db: Database
     record = creative.row(db, variants, tenant.business_id, campaign.id, variant_id, lock=True)
     if record["review_version"] != data.expected_version:
         raise HTTPException(409, "Creative review changed")
-    asset = creative.row(db, assets, tenant.business_id, campaign.id, record["asset_id"])
-    stored = creative.row(db, objects, tenant.business_id, campaign.id, asset["object_id"])
-    if asset["deleted_at"] is not None or stored["state"] != "sealed":
-        raise HTTPException(409, "Creative asset unavailable")
-    try:
-        store.read(stored["id"], stored["digest"], stored["size"])
-    except StorageError:
-        raise HTTPException(409, "Creative asset unavailable") from None
+    reason = _review_reason(data)
+    decision = data.decision
+    values = {"review_version": record["review_version"] + 1}
+    if decision != "changes_requested":
+        if record["review_status"] in {"approved", decision}:
+            raise HTTPException(409, "This creative decision cannot change")
+        asset = creative.row(db, assets, tenant.business_id, campaign.id, record["asset_id"])
+        stored = creative.row(db, objects, tenant.business_id, campaign.id, asset["object_id"])
+        if asset["deleted_at"] is not None or stored["state"] != "sealed":
+            raise HTTPException(409, "Creative asset unavailable")
+        try:
+            store.read(stored["id"], stored["digest"], stored["size"])
+        except StorageError:
+            raise HTTPException(409, "Creative asset unavailable") from None
     auth.recheck_locked_session(db, tenant.user_id, tenant.session_id)
-    result = db.execute(variants.update().where(variants.c.id == variant_id).values(
-        review_status=data.decision, review_version=record["review_version"]+1,
-        reviewed_by=tenant.user_id, reviewed_at=creative.clock(db),
-    ).returning(variants)).mappings().one()
-    security_audit.append(db, "creative_" + data.decision, actor=tenant.user_id, business=tenant.business_id)
+    now = creative.clock(db)
+    if decision != "changes_requested":
+        values.update(review_status=decision, reviewed_by=tenant.user_id, reviewed_at=now)
+    result = db.execute(variants.update().where(
+        *creative.scoped(variants, tenant.business_id, campaign.id),
+        variants.c.id == variant_id, variants.c.review_version == data.expected_version,
+    ).values(**values).returning(variants)).mappings().one_or_none()
+    if result is None:
+        raise HTTPException(409, "Creative review changed")
+    db.execute(reviews.insert().values(
+        id=uuid4(), business_id=tenant.business_id, campaign_id=campaign.id, variant_id=variant_id,
+        actor_id=tenant.user_id, version=values["review_version"], decision=decision, reason=reason, created_at=now,
+    ))
+    security_audit.append(db, "creative_" + decision, actor=tenant.user_id, business=tenant.business_id)
     db.commit()
     return variant_read(result)
 
