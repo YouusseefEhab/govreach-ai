@@ -172,6 +172,7 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
     creative_root.mkdir(mode=0o700)
     monkeypatch.setattr(settings, "creative_storage_root", creative_root)
     monkeypatch.setattr(settings, "creative_demo_enabled", True)
+    monkeypatch.setattr(settings, "creative_video_enabled", os.environ.get("MARKETPILOT_TEST_VIDEO") == "1")
     creative_store = LocalAssetStore(creative_root)
     # All browser contexts share the same loopback IP in this suite. The login
     # rate-limit scenario still exercises the production per-account threshold.

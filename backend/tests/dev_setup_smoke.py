@@ -16,6 +16,7 @@ from starlette.responses import JSONResponse
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.recovery_guard import PILOT_SCHEMA_REVISION
 from app.main import app
 from app.providers.gemini import get_text_provider
 from app.api.v1.auth import get_mail_keys
@@ -47,7 +48,7 @@ def test_vite_proxy_smoke(request, provider, monkeypatch, tmp_path):
     email = "proxy-smoke@example.test"
     with Session(engine) as db, db.begin():
         require_test_connection(db.connection(), schema)
-        assert MigrationContext.configure(db.connection()).get_current_revision() == "e81b74ac290d"
+        assert MigrationContext.configure(db.connection()).get_current_revision() == PILOT_SCHEMA_REVISION
         _, password = seed_user(db, email)
 
     def isolated_db():

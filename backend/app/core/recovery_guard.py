@@ -4,7 +4,7 @@ from sqlalchemy import text
 
 
 HOLD_PREFIX = "marketpilot-recovery-hold:"
-PILOT_SCHEMA_REVISION = "e81b74ac290d"
+PILOT_SCHEMA_REVISION = "2ce1d2470fb9"
 HOLD_QUERY = """
 SELECT pg_catalog.shobj_description(oid, 'pg_database')
 FROM pg_catalog.pg_database

@@ -258,6 +258,7 @@ test('creative fixture, worker-rendered Arabic draft, and owner review stay priv
     expect(state).toBe('completed')
 
     const preview = page.getByRole('img', { name: 'Synthetic promotional image preview' })
+    const card = page.locator('.creative__variant').filter({ has: page.locator('img') })
     await expect(preview).toBeVisible({ timeout: 14_000 })
     await expect.poll(() => preview.evaluate((image) => image.naturalHeight)).toBe(960)
     const media = await preview.getAttribute('src')
@@ -265,7 +266,7 @@ test('creative fixture, worker-rendered Arabic draft, and owner review stay priv
       responseFor(page, 'PATCH', /\/creative-variants\/[^/]+\/review$/), button(page, 'Approve').click(),
     ])
     expect(reviewed.status(), 'Approve the completed draft').toBe(200)
-    await expect(page.getByText('Approved', { exact: false })).toBeVisible()
+    await expect(card.getByText(/^Approved\s*·/)).toBeVisible()
     expect((await request.get(media)).status()).toBe(401)
     await page.setViewportSize({ width: 320, height: 720 })
     await button(page, 'ع').click()
@@ -273,7 +274,6 @@ test('creative fixture, worker-rendered Arabic draft, and owner review stay priv
     await expect(page.getByLabel('العنوان بالعربية')).toHaveAttribute('dir', 'rtl')
     const arabicPreview = page.getByRole('img', { name: 'معاينة صورة ترويجية تجريبية' })
     await expect(arabicPreview).toBeVisible()
-    const card = page.locator('.creative__variant')
     const boxes = await arabicPreview.evaluate((image) => {
       const img = image.getBoundingClientRect()
       const card = image.closest('article').getBoundingClientRect()
@@ -330,6 +330,62 @@ test('Arabic image queues only when the selected plan has Arabic copy', async ({
   await expect(button(page, 'Queue image')).toBeEnabled()
   await page.getByLabel('Plan revision').selectOption(original.id)
   await expect(button(page, 'Queue image')).toBeDisabled()
+})
+
+test('Arabic synthetic video plays and seeks over private HTTPS ranges', async ({ page, request }) => {
+  test.skip(process.env.MARKETPILOT_TEST_VIDEO !== '1', 'requires the pinned FFmpeg sandbox')
+  await signIn(page, 'creative-owner')
+  await selectBusiness(page)
+  await createCampaign(page, 'Synthetic browser video')
+  const campaign = campaignPath(page)
+  const jobs = campaign + '/creative-jobs'
+  const headers = await tenantHeaders(page)
+  await button(page, 'Creative').click()
+  await page.getByLabel('Arabic headline').fill('معجنات Cairo 24')
+  await page.getByLabel('Arabic description').fill('استلم علبة المعجنات (الجمعة)، الساعة ١٢!')
+  const [saved] = await Promise.all([
+    responseFor(page, 'POST', campaign + '/creative-plans'), button(page, 'Save creative plan').click(),
+  ])
+  expect(saved.status()).toBe(201)
+  await page.getByLabel('Creative format').selectOption('video')
+  await expect(button(page, 'Queue video')).toBeDisabled()
+  await page.getByLabel('English video headline').fill('Weekend pastries')
+  await page.getByLabel('English video description').fill('Pick up a pastry box from Cairo Bakery this weekend.')
+  const [reviewedCopy] = await Promise.all([
+    responseFor(page, 'POST', campaign + '/creative-plans'), button(page, 'Save creative plan').click(),
+  ])
+  expect(reviewedCopy.status()).toBe(201)
+  expect((await reviewedCopy.json()).english_video_copy_available).toBe(true)
+  await expect(button(page, 'Queue video')).toBeEnabled()
+  await page.getByLabel('Language', { exact: true }).selectOption('ar-EG')
+  await page.getByLabel('Aspect ratio').selectOption('9:16')
+  const [admitted] = await Promise.all([responseFor(page, 'POST', jobs), button(page, 'Queue video').click()])
+  expect(admitted.status()).toBe(202)
+  expect(admitted.request().postDataJSON()).toMatchObject({ duration_seconds: 6, locale: 'ar-EG', ratio: '9:16' })
+  const job = await admitted.json()
+  const worked = await request.post('/__e2e/creative/step', { headers: { 'X-MarketPilot-E2E': token } })
+  expect(worked.ok()).toBe(true)
+  const finished = await page.request.get(jobs + '/' + job.id, { headers })
+  expect(await finished.json()).toMatchObject({ state: 'completed' })
+  const preview = page.getByLabel('Silent synthetic video preview')
+  await expect(preview).toBeVisible({ timeout: 12_000 })
+  await expect.poll(() => preview.evaluate((video) => video.duration)).toBe(6)
+  const measured = await preview.evaluate((video) => ({ width: video.videoWidth, height: video.videoHeight }))
+  expect(measured).toEqual({ width: 396, height: 704 })
+  await preview.evaluate((video) => { video.currentTime = 4 })
+  await expect.poll(() => preview.evaluate((video) => !video.seeking && video.currentTime >= 3.9)).toBe(true)
+  const url = await preview.getAttribute('src')
+  const partial = await page.request.get(url, { headers: { Range: 'bytes=0-31' } })
+  expect(partial.status()).toBe(206)
+  expect(partial.headers()['content-type']).toBe('video/mp4')
+  expect(partial.headers()['cache-control']).toBe('no-store')
+  expect((await request.get(url, { headers: { Range: 'bytes=0-31' } })).status()).toBe(401)
+  const [reviewed] = await Promise.all([
+    responseFor(page, 'PATCH', /\/creative-variants\/[^/]+\/review$/), button(page, 'Approve').click(),
+  ])
+  expect(reviewed.status()).toBe(200)
+  await signOut(page)
+  await expect(preview).toHaveCount(0)
 })
 
 test('marketing CRUD, bilingual generation, review and history persist across reload', async ({ page }) => {

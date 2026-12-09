@@ -107,6 +107,9 @@ class Settings(BaseSettings):
     creative_demo_enabled: bool = False
     creative_storage_root: Path | None = None
     creative_limits: CreativeLimits = CreativeLimits()
+    creative_video_enabled: bool = False
+    creative_video_limits: CreativeLimits = CreativeLimits(user_daily=30, business_daily=60, global_daily=120,
+                                                          user_active=1, business_active=1, global_active=2)
     gemini_api_key: SecretStr = SecretStr("")
     gemini_model: str = Field(default="gemini-3.5-flash-lite", min_length=1)
     gemini_timeout_seconds: float = Field(default=90, gt=0, le=120)
@@ -158,6 +161,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_profile(self):
+        if self.creative_video_enabled and (
+            self.app_env != "development" or not self.creative_demo_enabled or self.auth_registration_enabled
+        ):
+            raise ValueError("Synthetic video requires the closed development creative demo")
         if self.auth_smtp is not None:
             raise ValueError("Use the dedicated mail worker and its external SMTP file")
         if self.app_env != "pilot" or self.pilot_process != "mail":

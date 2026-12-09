@@ -143,6 +143,8 @@ export function sessionApi(access: SessionAccess) {
               scoped<CreativeJob>(`${base}-jobs/${job}/retry`, { method: 'POST', signal, headers: { 'Idempotency-Key': key } }),
             upload: (file: File, signal: AbortSignal) =>
               scoped<CreativeAsset>(`${base}-uploads`, { method: 'POST', headers: { 'Content-Type': file.type }, body: file, signal }),
+            deleteAsset: (asset: string, signal: AbortSignal) =>
+              scoped<void>(`${base}-assets/${encodeURIComponent(asset)}`, { method: 'DELETE', signal }),
             review: (variant: CreativeVariant, decision: CreativeDecision, signal: AbortSignal) =>
               scoped<Pick<CreativeVariant, 'id' | 'review_status' | 'review_version'>>(`${base}-variants/${variant.id}/review`, {
                 ...json('PATCH', { decision, expected_version: variant.review_version }), signal,

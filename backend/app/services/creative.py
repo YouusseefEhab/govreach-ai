@@ -16,12 +16,13 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.recovery_guard import require_released_database
-from app.creative_media import InvalidImage, arabic_copy_available, normalize, validate_arabic_copy
+from app.creative_media import REFERENCE_MAX_BYTES, InvalidImage, arabic_copy_available, normalize, validate_arabic_copy, validate_copy
 from app.creative_storage import AssetStore, StorageError
+from app.creative_video import DockerSandbox, InvalidVideo, TemplateVideoProvider, VideoExecutionUncertain, VideoProvider
 from app.models.creative import assets, job_inputs, jobs, objects, plans, quota, reservations, variants
 from app.providers.text import GenerationError
 from app.repositories.campaign import get_campaign_for_update
-from app.repositories.generated_content import recent_approved_arabic_contents
+from app.repositories.generated_content import recent_approved_contents
 from app.services import auth, security_audit
 from app.services.provider_input import validate_provider_inputs
 from app.services.tenant import BusinessNotFound, PermissionDenied, get_tenant, require_role
@@ -61,30 +62,34 @@ def guard(db):
         require_released_database(db.connection())
 
 
-def gate(db) -> None:
+def gate(db, *, video=False) -> None:
     # Lock one row across independent worker and API connections. Bind a common policy
     # so conflicting deployments cannot silently multiply quotas.
-    digest = sha256(settings.creative_limits.model_dump_json().encode()).hexdigest()
+    limits = settings.creative_video_limits if video else settings.creative_limits
+    policy = quota.c.video_policy_digest if video else quota.c.policy_digest
+    digest = sha256(limits.model_dump_json().encode()).hexdigest()
     result = db.execute(update(quota).where(quota.c.id == 1).values(
-        policy_digest=func.coalesce(quota.c.policy_digest, digest),
-    ).returning(quota.c.policy_digest)).scalar_one_or_none()
+        {policy: func.coalesce(policy, digest)},
+    ).returning(policy)).scalar_one_or_none()
     if result != digest:
         raise HTTPException(503, "Creative quota unavailable")
 
 
-def _check_counts(db, actor, business, *, day=None):
-    limits = settings.creative_limits
+def _check_counts(db, actor, business, *, day=None, video=False, units=1):
+    limits = settings.creative_video_limits if video else settings.creative_limits
     active = day is None
     condition = (reservations.c.slot_at.is_not(None) & reservations.c.released_at.is_(None)
                  if active else reservations.c.utc_day == day)
+    measure = func.sum(reservations.c.work_units) if video and not active else func.count()
+    kind = reservations.c.work_units > 1 if video else reservations.c.work_units == 1
     counts = db.execute(select(
-        func.count().filter(reservations.c.actor_id == actor),
-        func.count().filter(reservations.c.business_id == business),
-        func.count(),
-    ).where(condition)).one()
+        measure.filter(reservations.c.actor_id == actor),
+        measure.filter(reservations.c.business_id == business),
+        measure,
+    ).where(condition, kind)).one()
     caps = ((limits.user_active, limits.business_active, limits.global_active) if active
             else (limits.user_daily, limits.business_daily, limits.global_daily))
-    return any(count >= cap for count, cap in zip(counts, caps))
+    return any((count or 0) + units > cap for count, cap in zip(counts, caps))
 
 
 def _check_storage_capacity(db, business):
@@ -121,7 +126,7 @@ def make_plan(db, tenant, campaign, options):
         if len(json.dumps(snapshot).encode()) > 8192:
             raise HTTPException(422, "Creative plan is too large")
     elif campaign.language in {"both", "arabic"}:
-        for source in recent_approved_arabic_contents(db, tenant.business_id, campaign.id):
+        for source in recent_approved_contents(db, tenant.business_id, campaign.id, "arabic"):
             if not isinstance(source.content, dict):
                 continue
             try:
@@ -130,6 +135,31 @@ def make_plan(db, tenant, campaign, options):
             except (InvalidImage, GenerationError):
                 continue
             with_copy = {**snapshot, "arabic_copy": copy, "arabic_copy_source": "approved", "arabic_content_id": source.id}
+            if len(json.dumps(with_copy).encode()) <= 8192:
+                snapshot = with_copy
+                break
+    if options.english_video_copy is not None:
+        require_role(tenant, "owner")
+        if not settings.creative_video_enabled or campaign.language == "arabic":
+            raise HTTPException(422, "English video copy is unavailable for this campaign")
+        try:
+            provided = options.english_video_copy.model_dump()
+            validate_provider_inputs(provided)
+            snapshot["video_english_copy"] = validate_copy(**provided, rtl=False)
+        except (InvalidImage, GenerationError):
+            raise HTTPException(422, "Enter suitable English video copy without credentials") from None
+        if len(json.dumps(snapshot).encode()) > 8192:
+            raise HTTPException(422, "Creative plan is too large")
+    elif settings.creative_video_enabled and campaign.language in {"both", "english"}:
+        for source in recent_approved_contents(db, tenant.business_id, campaign.id, "english"):
+            if not isinstance(source.content, dict):
+                continue
+            try:
+                copy = validate_copy(source.content.get("headline"), source.content.get("awareness_message"), rtl=False)
+                validate_provider_inputs(copy)
+            except (InvalidImage, GenerationError):
+                continue
+            with_copy = {**snapshot, "video_english_copy": copy, "video_english_content_id": source.id}
             if len(json.dumps(with_copy).encode()) <= 8192:
                 snapshot = with_copy
                 break
@@ -147,14 +177,19 @@ def make_plan(db, tenant, campaign, options):
 
 
 def admit(db, tenant, campaign, options, key, *, retry_of=None):
+    duration = options.duration_seconds
+    video = duration is not None
+    if video and not settings.creative_video_enabled:
+        raise HTTPException(503, "Synthetic video is unavailable")
     plan = row(db, plans, tenant.business_id, campaign.id, options.plan_id)
     languages = {"both": {"en", "ar-EG"}, "arabic": {"ar-EG"}, "english": {"en"}}
     if options.locale not in languages.get(plan["snapshot"]["locale"], set()):
         raise HTTPException(422, "Creative locale is not enabled for this plan")
     fingerprint = sha256(json.dumps(
-        [campaign.id, options.model_dump(mode="json"), str(retry_of) if retry_of else None], sort_keys=True,
+        [campaign.id, options.model_dump(mode="json", exclude={"duration_seconds"} if not video else None),
+         str(retry_of) if retry_of else None], sort_keys=True,
     ).encode()).hexdigest()
-    gate(db)
+    gate(db, video=video)
     auth.recheck_locked_session(db, tenant.user_id, tenant.session_id)
     existing = db.execute(select(jobs).where(
         jobs.c.business_id == tenant.business_id, jobs.c.actor_id == tenant.user_id, jobs.c.idempotency_key == key,
@@ -166,26 +201,30 @@ def admit(db, tenant, campaign, options, key, *, retry_of=None):
         return existing
     if options.locale == "ar-EG" and not arabic_copy_available(plan["snapshot"]):
         raise HTTPException(422, ARABIC_COPY_REQUIRED)
+    if video and options.locale == "en" and "video_english_copy" not in plan["snapshot"]:
+        raise HTTPException(422, "Save a new plan with owner-reviewed English video copy or approve suitable English campaign text")
+    scope = (tenant.business_id, campaign.id)
+    source = None
     if options.input_asset_id is not None:
-        asset = row(db, assets, tenant.business_id, campaign.id, options.input_asset_id)
-        if asset["deleted_at"] is not None or asset["kind"] != "upload":
-            raise HTTPException(404, "Creative resource not found")
+        source = _image_source(db, scope, options.input_asset_id, video=video)
     now = clock(db)
-    if _check_counts(db, tenant.user_id, tenant.business_id, day=now.date()):
+    if _check_counts(db, tenant.user_id, tenant.business_id, day=now.date(), video=video, units=duration or 1):
         raise HTTPException(429, "Daily creative quota reached")
     ident = uuid4()
     saved = db.execute(jobs.insert().values(
         id=ident, business_id=tenant.business_id, campaign_id=campaign.id, plan_id=options.plan_id,
         actor_id=tenant.user_id, session_id=tenant.session_id, idempotency_key=key, request_hash=fingerprint,
-        locale=options.locale, ratio=options.ratio, state="queued", created_at=now, retry_of=retry_of,
+        locale=options.locale, ratio=options.ratio, duration_seconds=duration,
+        state="queued", created_at=now, retry_of=retry_of,
     ).returning(jobs)).mappings().one()
     if options.input_asset_id:
         db.execute(job_inputs.insert().values(
             business_id=tenant.business_id, campaign_id=campaign.id, job_id=ident, asset_id=options.input_asset_id,
+            asset_digest=source["digest"] if video else None,
         ))
     db.execute(reservations.insert().values(
         id=uuid4(), business_id=tenant.business_id, campaign_id=campaign.id,
-        job_id=ident, actor_id=tenant.user_id, utc_day=now.date(),
+        job_id=ident, actor_id=tenant.user_id, utc_day=now.date(), work_units=duration or 1,
     ))
     security_audit.append(db, "creative_job_admitted", actor=tenant.user_id, business=tenant.business_id)
     db.commit()
@@ -196,6 +235,32 @@ def end(db, ident, state, now, *, error=None):
     db.execute(jobs.update().where(jobs.c.id == ident).values(
         state=state, finished_at=now, error_code=error, fence=None, lease_until=None,
     ))
+
+
+def _image_source(db, scope, asset_id, *, video):
+    asset = row(db, assets, *scope, asset_id)
+    if asset["deleted_at"] is not None or asset["mime_type"] != "image/png":
+        raise HTTPException(404, "Creative input is unavailable")
+    if asset["kind"] != "upload" and (not video or not db.scalar(select(variants.c.id).where(
+        *scoped(variants, *scope), variants.c.asset_id == asset_id, variants.c.review_status == "approved",
+    ))):
+        raise HTTPException(404, "Creative input is unavailable")
+    source = row(db, objects, *scope, asset["object_id"])
+    if source["state"] != "sealed" or source["size"] > REFERENCE_MAX_BYTES:
+        raise HTTPException(409, "Creative input is unavailable")
+    return source
+
+
+def _job_source(db, claim):
+    scope = (claim["business_id"], claim["campaign_id"])
+    saved = db.execute(select(job_inputs).where(*scoped(job_inputs, *scope), job_inputs.c.job_id == claim["id"])).mappings().one_or_none()
+    if saved is None:
+        return None
+    video = claim["duration_seconds"] is not None
+    source = _image_source(db, scope, saved["asset_id"], video=video)
+    if video and source["digest"] != saved["asset_digest"]:
+        raise HTTPException(409, "Creative input is no longer available")
+    return source
 
 
 def _authorize_worker(db, claim):
@@ -225,8 +290,11 @@ def _claim(bind):
         ).limit(10).with_for_update(skip_locked=True)).all()
         for ident, attempt in expired:
             end(db, ident, "ambiguous" if attempt else "failed", now, error="worker_lost")
-        job = db.execute(select(jobs).where(jobs.c.state == "queued").order_by(
-            jobs.c.created_at, jobs.c.id,
+        eligible = [jobs.c.state == "queued"]
+        if not settings.creative_video_enabled:
+            eligible.append(jobs.c.duration_seconds.is_(None))
+        job = db.execute(select(jobs).where(*eligible).order_by(
+            jobs.c.duration_seconds.is_not(None), jobs.c.created_at, jobs.c.id,
         ).limit(1).with_for_update(skip_locked=True)).mappings().one_or_none()
         if job is None:
             return None
@@ -245,19 +313,14 @@ def _prepare(bind, claim):
         plan = row(db, plans, *scope, claim["plan_id"])
         if claim["locale"] == "ar-EG" and not arabic_copy_available(plan["snapshot"]):
             raise ArabicCopyRequired
-        gate(db)
+        video = claim["duration_seconds"] is not None
+        gate(db, video=video)
         _authorize_worker(db, claim)
-        if _check_counts(db, claim["actor_id"], claim["business_id"]):
+        if _check_counts(db, claim["actor_id"], claim["business_id"], video=video):
             db.execute(jobs.update().where(jobs.c.id == claim["id"]).values(state="queued", fence=None, lease_until=None))
             return None
         _check_storage_capacity(db, claim["business_id"])
-        source_id = db.scalar(select(job_inputs.c.asset_id).where(job_inputs.c.job_id == claim["id"]))
-        source = None
-        if source_id is not None:
-            asset = row(db, assets, *scope, source_id)
-            source = row(db, objects, *scope, asset["object_id"])
-            if asset["deleted_at"] is not None or source["state"] != "sealed":
-                raise HTTPException(409, "Creative input is no longer available")
+        source = _job_source(db, claim)
         object_id = uuid4()
         now = clock(db)
         db.execute(objects.insert().values(
@@ -286,7 +349,10 @@ def _dispose(bind, claim, object_id, state, *, error=None):
         current = db.execute(select(jobs).where(jobs.c.id == claim["id"]).with_for_update()).mappings().one_or_none()
         now = clock(db)
         if current is not None and current["fence"] == claim["fence"]:
-            end(db, claim["id"], "canceled" if current["cancel_at"] is not None else state, now, error=error)
+            end(db, claim["id"], "canceled" if state != "ambiguous" and current["cancel_at"] is not None else state,
+                now, error=error)
+        if state == "ambiguous":
+            return
         if object_id:
             db.execute(objects.update().where(objects.c.id == object_id, objects.c.state == "staged").values(
                 state="delete_pending", delete_after=now,
@@ -297,7 +363,7 @@ def _dispose(bind, claim, object_id, state, *, error=None):
         ).values(released_at=now))
 
 
-def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _stage: None):
+def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _stage: None, *, video_provider: VideoProvider | None = None):
     claim = _claim(bind)
     if claim is None:
         return False
@@ -310,14 +376,29 @@ def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _st
         object_id, snapshot, source = prepared
         media = store.read(source["id"], source["digest"], source["size"]) if source else None
         checkpoint("before_render")
-        raw = render(snapshot, claim["locale"], claim["ratio"], media)
-        canonical, width, height = normalize(raw, "image/png")
+        duration = claim["duration_seconds"]
+        metadata = {"mime_type": "image/png"}
+        if duration is None:
+            raw = render(snapshot, claim["locale"], claim["ratio"], media)
+            canonical, width, height = normalize(raw, "image/png")
+        else:
+            template = {**snapshot, "video_template": True}
+            next_theme = "amber" if snapshot["theme"] == "blue" else "blue"
+            opening = render(template, claim["locale"], claim["ratio"], None)
+            closing = render({**template, "theme": next_theme}, claim["locale"], claim["ratio"], media)
+            provider = video_provider or TemplateVideoProvider(DockerSandbox())
+            output = provider.render((opening, closing), claim["ratio"], duration, claim["id"])
+            canonical, width, height = output.data, output.width, output.height
+            metadata = {"mime_type": "video/mp4", "duration_ms": output.duration_ms, "fps": output.fps, "codec": output.codec}
         checkpoint("before_store")
         digest, size = store.put(object_id, canonical)
         checkpoint("promoted")
         with Session(bind) as db, db.begin():
             guard(db)
             _authorize_worker(db, claim)
+            if duration is not None:
+                _job_source(db, claim)
+                auth.recheck_locked_session(db, claim["actor_id"], claim["session_id"])
             now = clock(db)
             scope = {"business_id": claim["business_id"], "campaign_id": claim["campaign_id"]}
             changed = db.execute(objects.update().where(
@@ -327,7 +408,7 @@ def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _st
                 raise HTTPException(409, "Creative object is no longer active")
             asset_id = uuid4()
             db.execute(assets.insert().values(
-                **scope, id=asset_id, object_id=object_id, kind="generated", mime_type="image/png",
+                **scope, **metadata, id=asset_id, object_id=object_id, kind="generated",
                 width=width, height=height, created_at=now,
             ))
             db.execute(variants.insert().values(**scope, id=uuid4(), job_id=claim["id"], asset_id=asset_id, created_at=now))
@@ -338,7 +419,9 @@ def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _st
         _dispose(bind, claim, object_id, "canceled", error="access_ended")
     except ArabicCopyRequired:
         _dispose(bind, claim, object_id, "failed", error="arabic_copy_required")
-    except (HTTPException, InvalidImage, StorageError, OSError, subprocess.SubprocessError):
+    except VideoExecutionUncertain:
+        _dispose(bind, claim, object_id, "ambiguous", error="sandbox_unconfirmed")
+    except (HTTPException, InvalidImage, InvalidVideo, StorageError, OSError, subprocess.SubprocessError):
         _dispose(bind, claim, object_id, "failed", error="render_failed")
     return True
 

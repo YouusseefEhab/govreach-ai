@@ -31,10 +31,14 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
   const [theme, setTheme] = useState<CreativePlan['theme']>('blue')
   const [headline, setHeadline] = useState('')
   const [description, setDescription] = useState('')
+  const [englishHeadline, setEnglishHeadline] = useState('')
+  const [englishDescription, setEnglishDescription] = useState('')
   const [selectedPlan, selectPlan] = useState('')
   const [locale, setLocale] = useState<CreativeLocale>(campaign.language === 'arabic' ? 'ar-EG' : 'en')
   const [ratio, setRatio] = useState<CreativeRatio>('1:1')
   const [asset, selectAsset] = useState('')
+  const [video, setVideo] = useState(false)
+  const [duration, setDuration] = useState('6')
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<{ cause: unknown; fallback?: string } | null>(null)
   const controller = useRef<AbortController | null>(null)
@@ -82,8 +86,14 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
   const planDetails = plans.data?.find((item) => item.id === plan)
   const arabicEnabled = campaign.language !== 'english'
   const arabicMissing = locale === 'ar-EG' && !planDetails?.arabic_copy_source
+  const videoEnabled = !!planDetails?.video_enabled
+  const renderVideo = videoEnabled && video
+  const englishVideoMissing = renderVideo && locale === 'en' && !planDetails?.english_video_copy_available
   const mediaById = new Map(assets.data?.map((item) => [item.id, item]))
-  const inputs = assets.data?.filter((item) => item.kind === 'upload') ?? []
+  const inputs = assets.data?.filter((item) => renderVideo ? item.video_reference : item.kind === 'upload') ?? []
+  const reference = inputs.some((item) => item.id === asset) ? asset : ''
+  const ownerCopyEnabled = isOwner && videoEnabled && campaign.language !== 'arabic'
+  const videoDuration = Number(duration)
   return (
     <section className="card creative" aria-label={t('creative.title')}>
       <div className="card__header"><h2>{t('creative.title')}</h2></div>
@@ -93,10 +103,12 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
           <form className="stack" onSubmit={(event) => {
             event.preventDefault()
             const arabicCopy = { headline: headline.trim(), description: description.trim() }
+            const englishCopy = { headline: englishHeadline.trim(), description: englishDescription.trim() }
             void action(async (signal) => {
               const saved = await endpoints.plan({
                 theme,
                 ...(arabicEnabled && (arabicCopy.headline || arabicCopy.description) && { arabic_copy: arabicCopy }),
+                ...(ownerCopyEnabled && (englishCopy.headline || englishCopy.description) && { english_video_copy: englishCopy }),
               }, signal)
               if (!signal.aborted) selectPlan(saved.id)
             }, 'creative.invalidCopy')
@@ -114,6 +126,20 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
                 <textarea id="creative-arabic-description" className="textarea" dir="rtl" lang="ar-EG"
                   aria-describedby="creative-copy-help" maxLength={600} value={description}
                   required={!!headline.trim()} onChange={(event) => setDescription(event.target.value)} />
+              </div>
+            </fieldset>}
+            {ownerCopyEnabled && <fieldset className="creative__copy stack">
+              <legend>{t('creative.englishReviewCopy')}</legend>
+              <p className="muted">{t('creative.englishReviewHelp')}</p>
+              <div className="field">
+                <label htmlFor="creative-english-headline">{t('creative.englishHeadline')}</label>
+                <input id="creative-english-headline" className="input" dir="ltr" lang="en" maxLength={120}
+                  value={englishHeadline} required={!!englishDescription.trim()} onChange={(event) => setEnglishHeadline(event.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor="creative-english-description">{t('creative.englishDescription')}</label>
+                <textarea id="creative-english-description" className="textarea" dir="ltr" lang="en" maxLength={600}
+                  value={englishDescription} required={!!englishHeadline.trim()} onChange={(event) => setEnglishDescription(event.target.value)} />
               </div>
             </fieldset>}
             <div className="row">
@@ -137,14 +163,25 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
           </div>
           <form className="row" onSubmit={(event) => {
             event.preventDefault()
-            if (!planDetails || arabicMissing) return
-            const data: CreativeJobInput = { plan_id: planDetails.id, locale, ratio, ...(asset && { input_asset_id: asset }) }
+            if (!planDetails || arabicMissing || englishVideoMissing) return
+            if (renderVideo && (!Number.isInteger(videoDuration) || videoDuration < 6 || videoDuration > 15)) return
+            const data: CreativeJobInput = {
+              plan_id: planDetails.id, locale, ratio, ...(reference && { input_asset_id: reference }),
+              ...(renderVideo && { duration_seconds: videoDuration }),
+            }
             queueOrRetry(JSON.stringify(data), (key, signal) => endpoints.queue(data, key, signal))
           }}>
             <label>{t('creative.plan')} <select className="select" value={plan ?? ''} onChange={(event) => selectPlan(event.target.value)}>
               {!plan && <option value="">{t('creative.noPlan')}</option>}
               {plans.data?.map((item) => <option key={item.id} value={item.id}>{item.revision}</option>)}
             </select></label>
+            {videoEnabled && <label>{t('creative.format')} <select className="select" value={renderVideo ? 'video' : 'image'}
+              onChange={(event) => setVideo(event.target.value === 'video')}>
+              <option value="image">{t('creative.image')}</option>
+              <option value="video">{t('creative.video')}</option>
+            </select></label>}
+            {renderVideo && <label>{t('creative.duration')} <input className="input" type="number" min={6} max={15}
+              step={1} required value={duration} onChange={(event) => setDuration(event.target.value)} /></label>}
             <label>{t('camp.col.language')} <select aria-label={t('camp.col.language')} className="select" value={locale} onChange={(event) => setLocale(event.target.value as CreativeLocale)}>
               {campaign.language !== 'arabic' && <option value="en">English</option>}
               {campaign.language !== 'english' && <option value="ar-EG">العربية المصرية</option>}
@@ -152,13 +189,25 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
             <label>{t('creative.ratio')} <select className="select" value={ratio} onChange={(event) => setRatio(event.target.value as CreativeRatio)}>
               <option>1:1</option><option>9:16</option><option>16:9</option>
             </select></label>
-            <label>{t('creative.reference')} <select className="select" value={asset} onChange={(event) => selectAsset(event.target.value)}>
+            <label>{t('creative.reference')} <select className="select" value={reference} onChange={(event) => selectAsset(event.target.value)}>
               <option value="">{t('creative.noReference')}</option>
               {inputs.map((item, index) => <option key={item.id} value={item.id}>{index + 1} · {item.width} × {item.height}</option>)}
             </select></label>
-            <button type="submit" className="btn btn-gold" disabled={!planDetails || arabicMissing || pending}
-              aria-describedby={arabicMissing && planDetails ? 'creative-arabic-missing' : undefined}>{t('creative.queue')}</button>
+            <button type="submit" className="btn btn-gold" disabled={!planDetails || arabicMissing || englishVideoMissing || pending}
+              aria-describedby={arabicMissing && planDetails ? 'creative-arabic-missing' : englishVideoMissing ? 'creative-english-missing' : undefined}
+            >{t(renderVideo ? 'creative.queueVideo' : 'creative.queue')}</button>
           </form>
+          {renderVideo && <p className="muted">{t(reference ? 'creative.referenceVideoHelp' : 'creative.storyboardHelp')}</p>}
+          {isOwner && mediaById.get(reference)?.kind === 'upload' && (
+            <button type="button" className="btn btn-ghost btn-sm" disabled={pending} onClick={() => {
+              if (!window.confirm(t('creative.removeReferencePrompt'))) return
+              void action(async (signal) => {
+                await endpoints.deleteAsset(reference, signal)
+                if (!signal.aborted) selectAsset('')
+              })
+            }}>{t('creative.removeReference')}</button>
+          )}
+          {englishVideoMissing && <p id="creative-english-missing" role="status">{t('creative.englishVideoMissing')}</p>}
           {arabicMissing && planDetails && <p id="creative-arabic-missing" role="status">{t('creative.arabicMissing')}</p>}
           {locale === 'ar-EG' && planDetails?.arabic_copy_source && (
             <p className="muted" role="status">{t(`creative.copySource.${planDetails.arabic_copy_source}`)}</p>
@@ -170,7 +219,9 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
         <h3>{t('creative.jobs')}</h3>
         <ul className="stack" aria-live="polite">
           {jobs.data?.map((job) => <li key={job.id} className="row">
-            <span>{t(`creative.${job.state}`)} · <bdi>{job.locale} / {job.ratio}</bdi></span>
+            <span>{t(`creative.${job.state}`)} · <bdi>{job.locale} / {job.ratio}</bdi>
+              {job.duration_seconds != null && <> · {t('creative.videoDuration').replace('{seconds}', String(job.duration_seconds))}</>}
+            </span>
             {canEdit && ['queued', 'running'].includes(job.state) && (
               <button type="button" className="btn btn-ghost btn-sm" disabled={pending} onClick={() => void action((signal) => endpoints.cancel(job.id, signal))}>{t('creative.cancel')}</button>
             )}
@@ -185,7 +236,11 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
             const media = mediaById.get(item.asset_id)
             const job = jobs.data?.find((entry) => entry.id === item.job_id)
             return <article className="card creative__variant" key={item.id} data-ratio={item.ratio}>
-              {media && (
+              {media?.mime_type === 'video/mp4' && (
+                <video src={endpoints.preview(item.asset_id)} aria-label={t('creative.videoPreview')} controls playsInline
+                  preload="metadata" width={media.width} height={media.height} />
+              )}
+              {media?.mime_type === 'image/png' && (
                 <img src={endpoints.preview(item.asset_id)} alt={t('creative.preview')} loading="lazy"
                   width={media.width} height={media.height} />
               )}
@@ -201,6 +256,8 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
                     selectPlan(job.plan_id)
                     setLocale(job.locale)
                     setRatio(job.ratio)
+                    setVideo(job.duration_seconds != null)
+                    setDuration(String(job.duration_seconds ?? 6))
                     selectAsset('')
                   }}>{t('creative.useSettings')}</button>
                 )}

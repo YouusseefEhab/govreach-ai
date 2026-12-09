@@ -21,6 +21,7 @@ PALETTES = {"blue": ("#052852", "#1268a1"), "amber": ("#452814", "#9c4a19")}
 SIGNATURES = {"image/png": b"\x89PNG\r\n\x1a\n", "image/jpeg": b"\xff\xd8\xff"}
 ARABIC_HEADLINE_MAX = 120
 ARABIC_DESCRIPTION_MAX = 600
+REFERENCE_MAX_BYTES = 1024**2
 MARGIN = 56
 
 
@@ -92,14 +93,14 @@ def font_at(size):
     return ImageFont.truetype(ROOT / "creative_fonts" / "DejaVuSans.ttf", size, layout_engine=ImageFont.Layout.BASIC)
 
 
-def arabic_layout(draw, copy, width, height):
+def copy_layout(draw, copy, width, height, *, rtl):
     """Fit the original copy on all ratios without substituting or truncating text."""
     available = width - 2 * MARGIN
     for headline_size, description_size in ((max(23, width // 21), 20), (24, 18), (20, 16)):
         layout = []
         for value, size, spacing in ((copy["headline"], headline_size, 7), (copy["description"], description_size, 5)):
             font = font_at(size)
-            lines = [visual(line, rtl=True) for line in wrap(draw, value, font, available, rtl=True)]
+            lines = [visual(line, rtl=rtl) for line in wrap(draw, value, font, available, rtl=rtl)]
             if any(draw.textlength(line, font=font) > available for line in lines):
                 break
             layout.extend((line, font, size + spacing) for line in lines)
@@ -110,18 +111,23 @@ def arabic_layout(draw, copy, width, height):
 
 
 def validate_arabic_copy(headline, description):
+    return validate_copy(headline, description, rtl=True)
+
+
+def validate_copy(headline, description, *, rtl):
     copy = {}
+    script = "ARABIC LETTER " if rtl else "LATIN "
     for field, value, limit in (("headline", headline, ARABIC_HEADLINE_MAX),
                                 ("description", description, ARABIC_DESCRIPTION_MAX)):
         if not isinstance(value, str) or any(category(char).startswith("C") and char not in "\r\n\t" for char in value):
             raise InvalidImage
         normalized = " ".join(value.split())
-        if len(normalized) > limit or not any(name(char, "").startswith("ARABIC LETTER ") for char in normalized):
+        if len(normalized) > limit or not any(char.isalpha() and name(char, "").startswith(script) for char in normalized):
             raise InvalidImage
         copy[field] = normalized
     draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
     for width, height in SIZES.values():
-        arabic_layout(draw, copy, width, height)
+        copy_layout(draw, copy, width, height, rtl=rtl)
     return copy
 
 
@@ -148,7 +154,9 @@ class DemoImageProvider:
         if ar:
             if not arabic_copy_available(snapshot):
                 raise InvalidImage
-            layout = arabic_layout(draw, snapshot["arabic_copy"], width, height)
+            layout = copy_layout(draw, snapshot["arabic_copy"], width, height, rtl=True)
+        elif snapshot.get("video_template"):
+            layout = copy_layout(draw, snapshot["video_english_copy"], width, height, rtl=False)
         else:
             font = font_at(max(23, width // 21))
             available = width - 2 * MARGIN
@@ -173,8 +181,10 @@ if __name__ == "__main__":
     # The worker sends only a bounded, screened snapshot and an optional known PNG fixture.
     import base64
 
-    payload = json.loads(sys.stdin.buffer.read(16000))
+    payload = json.loads(sys.stdin.buffer.read(2 * REFERENCE_MAX_BYTES))
     source = base64.b64decode(payload["source"], validate=True) if payload["source"] else None
+    if source is not None and len(source) > REFERENCE_MAX_BYTES:
+        raise InvalidImage
     provider: ImageProvider = DemoImageProvider()
     result = provider.render(payload["snapshot"], payload["locale"], payload["ratio"], source)
     sys.stdout.buffer.write(result)

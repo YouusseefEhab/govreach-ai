@@ -1,6 +1,6 @@
-# Synthetic creative image demo
+# Synthetic creative image and short-video demo
 
-Phase 2B.2 is a development-only demo. The private pilot image refuses
+The creative workspace is a development-only demo. The private pilot image refuses
 creative requests even if the demo flag is set. Registration must stay closed.
 The only renderer is local, with no paid provider, USD reservation, upload
 URL importer, or publishing adapter.
@@ -46,6 +46,68 @@ so that re-encoding can be verified.
 An [Egyptian Arabic portrait example](../../backend/app/creative_fixtures/example-ar.png)
 shows the deterministic renderer's output.
 
+## Short video
+
+Use a dedicated demo database upgraded to `2ce1d2470fb9` and a trusted local
+Linux Docker engine on AMD64. On Windows, use Docker Desktop in Linux
+container mode. The worker uses the local Desktop pipe on Windows and
+`/var/run/docker.sock` on Linux. Keep the API independent of Docker access.
+Treat the dedicated worker account and its daemon access as privileged on
+the host. The codec containers receive neither the daemon socket nor the
+worker's environment.
+
+Preload the reviewed image once, before launching the API and worker with
+video enabled. Runtime always uses `--pull=never`.
+
+```powershell
+docker pull docker.io/jrottenberg/ffmpeg@sha256:591aa91d5ca6724a79e2d5d0f99f411b32a5a394afe3ff328ce9785428c1519a
+$env:CREATIVE_VIDEO_ENABLED = 'true'
+```
+
+Set the flag in both processes. Closed registration and the development
+creative demo are required. Missing Docker support, a missing pinned image,
+or an unexpected container configuration fails the render before dispatch.
+The worker inspects seccomp, CPU, memory, swap and PID support and verifies
+each container before starting it. The codec runs as UID/GID 65532 with no
+capabilities, a read-only root, a disabled external network, and no mounts.
+The caps are one CPU, 192 MiB of memory with no extra swap, 32 processes,
+12 CPU seconds per codec invocation, 14 wall seconds for encode and 6 for
+probe, and 10 MiB for MP4 bytes. The pipe-only codec receives fixed command
+arguments and synthetic frames. An unconfirmed process-tree cleanup retains
+the reservation. Use the container label `marketpilot.creative.job` when
+investigating such a job.
+
+For English, approve suitable campaign text before saving a plan, or save
+an initial plan and use the owner-only English fields to save reviewed copy
+in a new revision. For Egyptian Arabic, save suitable approved campaign text
+or enter the Arabic headline and description in the plan. Choose
+**Short video**, an aspect ratio and 6–15 seconds. Without a reference the
+worker renders two template cards from the frozen copy. A normalized demo
+fixture or an owner-approved generated PNG can appear on the second card.
+The worker checks the reference's stored digest and eligibility again
+before publication. Completed MP4s remain drafts until explicit owner
+review. The preview supports native browser playback and seeking.
+
+`CREATIVE_VIDEO_LIMITS` uses the same JSON structure as the image limits.
+It defaults to 30, 60 and 120 video seconds per UTC day per user, business
+and globally, with 1, 1 and 2 active jobs, respectively. It has a separate
+durable policy digest. Failed or canceled requests retain their daily
+units. A retry reserves new units and creates a separate job.
+
+The pinned FFmpeg 8.1.3 build includes libx264 and reports `--enable-gpl`
+and `--enable-nonfree`. FFmpeg identifies this build as nonredistributable.
+Use the operator-preloaded image for local evaluation. Packaging the codec
+requires a redistributable build and a license review. See
+[FFmpeg licensing](https://www.ffmpeg.org/legal.html) and the
+[FFmpeg image project](https://github.com/jrottenberg/ffmpeg).
+Review current advisories before changing the pin. Verify any replacement
+with the same isolation, playback and reproducibility checks.
+
+For isolated tests, preload the same image and set
+`MARKETPILOT_TEST_VIDEO=1` on the PostgreSQL and HTTPS browser commands in
+the root README. Use `marketpilot_integration_test` on a disposable instance.
+CI exercises only local template media and fake text and mail.
+
 `CREATIVE_LIMITS` accepts a JSON object overriding the defaults
 `user_daily=10`, `business_daily=30`, `global_daily=80`, `user_active=1`,
 `business_active=2`, `global_active=4`. Use the same policy for all API
@@ -69,7 +131,9 @@ environment. This profile supports no real-user media.
 
 Keep the writer and cleanup worker stopped while taking a media manifest.
 `scripts.creative_manifest.build_manifest` verifies each sealed object's
-UUID, size and SHA-256 against the private volume. Encrypt those immutable
+UUID, size and SHA-256 against the private volume and marks MP4 entries
+with their media type. Keep the private UUID filenames intact for both formats.
+Encrypt those immutable
 files and the manifest independently of the PostgreSQL archive. Keep an
 authenticated receipt linking the manifest, database dump and revision.
 This demo supplies verification helpers and an isolated rehearsal. It
@@ -78,7 +142,7 @@ does not automate media archive encryption or release.
 A database-only restore marks sealed objects `unverified` and fences
 in-flight jobs. The recovery hold continues to block startup. Verify a
 restored volume against the manifest before any reviewed operator
-reconciliation. A failed or missing verification cannot expose an image.
+reconciliation. A failed or missing verification keeps media private.
 Cleanup handles cataloged tombstones and old staging objects with no
 open reservation. It never touches raw paths supplied by users or
 deletes ambiguous work. Use `scripts.creative_manifest.orphaned_keys` with

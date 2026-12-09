@@ -143,25 +143,39 @@ export type CreativeDecision = 'approved' | 'rejected'
 export interface CreativePlanInput {
   theme: 'blue' | 'amber'
   arabic_copy?: { headline: string; description: string }
+  english_video_copy?: { headline: string; description: string }
 }
 export interface CreativePlan {
   id: string
   revision: number
   theme: CreativePlanInput['theme']
   arabic_copy_source: 'approved' | 'editor' | null
+  video_enabled: boolean
+  english_video_copy_available: boolean
 }
 export interface CreativeJobInput {
   plan_id: string
   locale: CreativeLocale
   ratio: CreativeRatio
   input_asset_id?: string
+  duration_seconds?: number
 }
-export interface CreativeJob extends Omit<CreativeJobInput, 'input_asset_id'> {
+export interface CreativeJob extends Omit<CreativeJobInput, 'input_asset_id' | 'duration_seconds'> {
   id: string
   state: CreativeState
   error_code: string | null
+  duration_seconds: number | null
 }
-export interface CreativeAsset { id: string; kind: 'generated' | 'upload'; width: number; height: number }
+export interface CreativeAsset {
+  id: string
+  kind: 'generated' | 'upload'
+  mime_type: 'image/png' | 'video/mp4'
+  width: number
+  height: number
+  duration_ms: number | null
+  fps: number | null
+  video_reference: boolean
+}
 export interface CreativeVariant {
   id: string
   job_id: string

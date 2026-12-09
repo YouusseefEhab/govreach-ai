@@ -136,10 +136,10 @@ def list_campaign_contents(
     return list(db.scalars(statement).all())
 
 
-def recent_approved_arabic_contents(db: Session, business_id: UUID, campaign_id: int) -> list[GeneratedContent]:
+def recent_approved_contents(db: Session, business_id: UUID, campaign_id: int, language: OutputLanguage) -> list[GeneratedContent]:
     statement = (
         _business_contents(business_id)
-        .where(GeneratedContent.campaign_id == campaign_id, GeneratedContent.language == "arabic",
+        .where(GeneratedContent.campaign_id == campaign_id, GeneratedContent.language == language,
                GeneratedContent.review_status == "approved")
         .order_by(GeneratedContent.created_at.desc(), GeneratedContent.id.desc())
         .limit(20)

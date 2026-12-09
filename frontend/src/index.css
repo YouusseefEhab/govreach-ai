@@ -720,7 +720,8 @@ button {
 .creative__variant[data-ratio="9:16"] { --preview-width: calc(var(--preview-height) * .5625); }
 .creative__variant[data-ratio="16:9"] { --preview-width: calc(var(--preview-height) * 1.7778); }
 
-.creative__variant img {
+.creative__variant img,
+.creative__variant video {
   display: block;
   inline-size: 100%;
   block-size: auto;

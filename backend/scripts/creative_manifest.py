@@ -9,8 +9,11 @@ def build_manifest(rows, store: AssetStore):
     for key, digest, size in rows:
         if len(entries) >= 600:
             raise ValueError("Creative manifest exceeds the supported object limit")
-        store.read(key, digest, size)
-        entries.append({"id": str(key), "sha256": digest, "bytes": size})
+        data = store.read(key, digest, size)
+        entry = {"id": str(key), "sha256": digest, "bytes": size}
+        if data[4:8] == b"ftyp":
+            entry["mime_type"] = "video/mp4"
+        entries.append(entry)
     return sorted(entries, key=lambda item: item["id"])
 
 

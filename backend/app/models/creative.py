@@ -64,9 +64,16 @@ assets = table(
     sa.Column("kind", sa.String(10), nullable=False),
     sa.Column("mime_type", sa.String(20), nullable=False),
     sa.Column("width", sa.Integer(), nullable=False), sa.Column("height", sa.Integer(), nullable=False),
+    sa.Column("duration_ms", sa.Integer()), sa.Column("fps", sa.SmallInteger()), sa.Column("codec", sa.String(8)),
     timestamp("created_at"), timestamp("deleted_at", nullable=True),
     scoped_fk("object_id", "creative_objects"),
-    sa.CheckConstraint("kind IN ('upload','generated') AND mime_type = 'image/png'", name="ck_creative_asset_type"),
+    sa.CheckConstraint(
+        "(kind IN ('upload','generated') AND mime_type = 'image/png' AND duration_ms IS NULL AND fps IS NULL AND codec IS NULL) "
+        "OR (kind = 'generated' AND mime_type = 'video/mp4' AND duration_ms IS NOT NULL AND duration_ms BETWEEN 6000 AND 15000 "
+        "AND fps IS NOT NULL AND fps BETWEEN 1 AND 30 AND codec IS NOT NULL AND codec = 'h264' "
+        "AND width <= 720 AND height <= 720 AND width % 2 = 0 AND height % 2 = 0)",
+        name="ck_creative_asset_type",
+    ),
     sa.CheckConstraint(
         "width BETWEEN 1 AND 4096 AND height BETWEEN 1 AND 4096 AND width * height <= 12000000",
         name="ck_creative_asset_dimensions",
@@ -82,6 +89,7 @@ jobs = table(
     sa.Column("idempotency_key", sa.Uuid(), nullable=False),
     sa.Column("request_hash", sa.String(64), nullable=False),
     sa.Column("locale", sa.String(5), nullable=False), sa.Column("ratio", sa.String(4), nullable=False),
+    sa.Column("duration_seconds", sa.SmallInteger()),
     sa.Column("state", sa.String(12), nullable=False),
     sa.Column("attempt", sa.SmallInteger(), nullable=False, server_default="0"),
     sa.Column("fence", sa.Uuid()), timestamp("lease_until", nullable=True),
@@ -90,6 +98,7 @@ jobs = table(
     scoped_fk("plan_id", "creative_plans"), scoped_fk("retry_of", "creative_jobs"),
     sa.UniqueConstraint("business_id", "actor_id", "idempotency_key", name="uq_creative_job_idempotency"),
     sa.CheckConstraint("locale IN ('en','ar-EG') AND ratio IN ('1:1','9:16','16:9')", name="ck_creative_job_options"),
+    sa.CheckConstraint("duration_seconds IS NULL OR duration_seconds BETWEEN 6 AND 15", name="ck_creative_job_duration"),
     sa.CheckConstraint(
         "state IN ('queued','running','completed','failed','canceled','ambiguous') AND attempt BETWEEN 0 AND 1 AND "
         "((state = 'running' AND fence IS NOT NULL AND lease_until IS NOT NULL) OR "
@@ -104,6 +113,8 @@ job_inputs = sa.Table(
     "creative_job_inputs", Base.metadata, *scope(),
     sa.Column("job_id", sa.Uuid(), primary_key=True),
     sa.Column("asset_id", sa.Uuid(), nullable=False),
+    sa.Column("asset_digest", sa.String(64)),
+    sa.CheckConstraint("asset_digest IS NULL OR length(asset_digest) = 64", name="ck_creative_input_digest"),
     scoped_fk("job_id", "creative_jobs"), scoped_fk("asset_id", "creative_assets"),
     sa.Index("ix_creative_job_input_asset", "asset_id"),
 )
@@ -127,6 +138,7 @@ variants = table(
 quota = sa.Table(
     "creative_quota_state", Base.metadata, sa.Column("id", sa.SmallInteger(), primary_key=True, autoincrement=False),
     sa.Column("policy_digest", sa.String(64)),
+    sa.Column("video_policy_digest", sa.String(64)),
     sa.CheckConstraint("id = 1", name="ck_creative_quota_singleton"),
 )
 
@@ -137,7 +149,8 @@ reservations = table(
     sa.Column("work_units", sa.Integer(), nullable=False, server_default="1"),
     timestamp("slot_at", nullable=True), timestamp("released_at", nullable=True),
     sa.CheckConstraint(
-        "work_units = 1 AND (released_at IS NULL OR (slot_at IS NOT NULL AND released_at >= slot_at))",
+        "(work_units = 1 OR work_units BETWEEN 6 AND 15) "
+        "AND (released_at IS NULL OR (slot_at IS NOT NULL AND released_at >= slot_at))",
         name="ck_creative_reservation",
     ),
     sa.Index("ix_creative_reservation_day", "utc_day", "business_id", "actor_id"),

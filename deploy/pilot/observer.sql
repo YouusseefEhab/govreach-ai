@@ -6,7 +6,7 @@ BEGIN
     IF current_database() <> 'marketpilot_pilot'
        OR current_setting('server_version_num')::integer NOT BETWEEN 160000 AND 169999
        OR (SELECT array_agg(version_num) FROM public.alembic_version)
-          IS DISTINCT FROM ARRAY['e81b74ac290d']::varchar[] THEN
+          IS DISTINCT FROM ARRAY['2ce1d2470fb9']::varchar[] THEN
         RAISE EXCEPTION 'Unexpected pilot monitoring target or revision';
     END IF;
 END;

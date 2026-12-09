@@ -68,17 +68,21 @@ jobs:
         run: |
           npm ci
           npx --no-install playwright install --with-deps chromium
+      - name: Preload pinned synthetic video sandbox
+        run: docker pull docker.io/jrottenberg/ffmpeg@sha256:591aa91d5ca6724a79e2d5d0f99f411b32a5a394afe3ff328ce9785428c1519a
       - name: Verify PostgreSQL and the HTTPS browser and development proxy
         env:
           DATABASE_URL: postgresql+psycopg://marketpilot_test:test_only_password@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/marketpilot_integration_test
           MARKETPILOT_TEST_DATABASE_URL: postgresql+psycopg://marketpilot_test:test_only_password@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/marketpilot_integration_test
           MARKETPILOT_E2E_BROWSER: chromium
+          MARKETPILOT_TEST_VIDEO: "1"
         run: |
           python - <<'PY'
           from alembic import command
           from alembic.config import Config
           from alembic.runtime.migration import MigrationContext
           from app.core.config import settings
+          from app.core.recovery_guard import PILOT_SCHEMA_REVISION
           from scripts.isolated_database import diagnostic_connection
 
           config = Config("alembic.ini")
@@ -87,13 +91,13 @@ jobs:
               command.upgrade(config, "head")
               command.check(config)
           with diagnostic_connection() as connection:
-              assert MigrationContext.configure(connection).get_current_revision() == "e81b74ac290d"
+              assert MigrationContext.configure(connection).get_current_revision() == PILOT_SCHEMA_REVISION
           PY
           python -m scripts.check_generation_api
           python -m pytest -q -s --postgres-integration \
             tests/test_auth.py tests/test_tenant_migration.py tests/test_tenant_authorization.py \
             tests/test_marketing_integration.py tests/test_account_lifecycle.py tests/test_generation_quota.py \
-            tests/test_mail_outbox.py tests/test_pilot_recovery.py tests/test_pilot_observability.py tests/test_creative.py \
+            tests/test_mail_outbox.py tests/test_pilot_recovery.py tests/test_pilot_observability.py tests/test_creative.py tests/test_creative_video.py \
             tests/browser_e2e.py tests/dev_setup_smoke.py
 
   frontend:

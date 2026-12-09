@@ -1,6 +1,7 @@
-"""Opt-in, synthetic-only image workflow."""
+"""Opt-in, synthetic-only creative workflow."""
 
 from datetime import datetime
+import re
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -54,9 +55,14 @@ class ArabicCopy(CreativeRequest):
     description: str = Field(min_length=1, max_length=ARABIC_DESCRIPTION_MAX)
 
 
+class EnglishVideoCopy(ArabicCopy):
+    """English storyboard text that the owner has reviewed."""
+
+
 class PlanCreate(CreativeRequest):
     theme: Literal["blue", "amber"] = "blue"
     arabic_copy: ArabicCopy | None = None
+    english_video_copy: EnglishVideoCopy | None = None
 
 
 class ImageJobCreate(CreativeRequest):
@@ -64,6 +70,7 @@ class ImageJobCreate(CreativeRequest):
     locale: Literal["en", "ar-EG"]
     ratio: Literal["1:1", "9:16", "16:9"]
     input_asset_id: UUID | None = None
+    duration_seconds: int | None = Field(default=None, ge=6, le=15, strict=True, description="Set to queue a synthetic video.")
 
 
 class Review(CreativeRequest):
@@ -76,6 +83,8 @@ class PlanRead(BaseModel):
     revision: int
     theme: Literal["blue", "amber"]
     arabic_copy_source: Literal["approved", "editor"] | None
+    video_enabled: bool
+    english_video_copy_available: bool
     created_at: datetime
 
 
@@ -84,6 +93,7 @@ class JobRead(BaseModel):
     plan_id: UUID
     locale: Literal["en", "ar-EG"]
     ratio: Literal["1:1", "9:16", "16:9"]
+    duration_seconds: int | None
     state: Literal["queued", "running", "completed", "failed", "canceled", "ambiguous"]
     error_code: str | None
     created_at: datetime
@@ -93,9 +103,13 @@ class JobRead(BaseModel):
 class AssetRead(BaseModel):
     id: UUID
     kind: Literal["upload", "generated"]
-    mime_type: Literal["image/png"]
+    mime_type: Literal["image/png", "video/mp4"]
     width: int
     height: int
+    duration_ms: int | None
+    fps: int | None
+    codec: Literal["h264"] | None
+    video_reference: bool = False
     created_at: datetime
 
 
@@ -114,7 +128,8 @@ class VariantRead(ReviewRead):
 
 
 def job_read(row):
-    return {key: row[key] for key in ("id", "plan_id", "locale", "ratio", "state", "error_code", "created_at", "finished_at")}
+    keys = ("id", "plan_id", "locale", "ratio", "duration_seconds", "state", "error_code", "created_at", "finished_at")
+    return {key: row[key] for key in keys}
 
 
 def plan_read(row):
@@ -122,11 +137,14 @@ def plan_read(row):
     return {
         "id": row["id"], "revision": row["revision"], "theme": snapshot["theme"], "created_at": row["created_at"],
         "arabic_copy_source": snapshot.get("arabic_copy_source") if arabic_copy_available(snapshot) else None,
+        "video_enabled": settings.creative_video_enabled,
+        "english_video_copy_available": "video_english_copy" in snapshot,
     }
 
 
 def asset_read(row):
-    return {key: row[key] for key in ("id", "kind", "mime_type", "width", "height", "created_at")}
+    keys = ("id", "kind", "mime_type", "width", "height", "duration_ms", "fps", "codec", "created_at")
+    return {**{key: row[key] for key in keys}, "video_reference": row["kind"] == "upload" or row.get("approved_image", False)}
 
 
 def variant_read(row):
@@ -199,7 +217,8 @@ def retry_job(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSessi
     if previous["state"] not in ("failed", "canceled"):
         raise HTTPException(409, "Creative job cannot be retried")
     source = db.scalar(select(job_inputs.c.asset_id).where(job_inputs.c.job_id == job_id))
-    data = ImageJobCreate(plan_id=previous["plan_id"], locale=previous["locale"], ratio=previous["ratio"], input_asset_id=source)
+    data = ImageJobCreate(plan_id=previous["plan_id"], locale=previous["locale"], ratio=previous["ratio"],
+                          input_asset_id=source, duration_seconds=previous["duration_seconds"])
     return job_read(creative.admit(db, tenant, campaign, data, key, retry_of=job_id))
 
 
@@ -267,7 +286,12 @@ async def upload(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSe
 def list_assets(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSession, limit: Limit = 30,
                 skip: Annotated[int, Query(ge=0, le=10000)] = 0):
     marketing(campaign)
-    found = db.execute(select(assets).join(objects, objects.c.id == assets.c.object_id).where(
+    approved = select(variants.c.id).where(
+        variants.c.asset_id == assets.c.id, *creative.scoped(variants, tenant.business_id, campaign.id),
+        variants.c.review_status == "approved",
+    ).exists()
+    found = db.execute(select(assets, ((assets.c.mime_type == "image/png") & approved).label("approved_image"))
+                       .join(objects, objects.c.id == assets.c.object_id).where(
         *creative.scoped(assets, tenant.business_id, campaign.id), assets.c.deleted_at.is_(None),
         objects.c.state == "sealed",
     ).order_by(assets.c.created_at.desc(), assets.c.id.desc()).offset(skip).limit(limit)).mappings()
@@ -327,13 +351,28 @@ def delete_asset(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSe
     return Response(status_code=204)
 
 
-def media(business_id, asset_id, session, db, store, *, head=False, download=False):
-    get_tenant(db, business_id, session.user.id, session.session_id)
-    record = db.execute(select(objects.c.id, objects.c.digest, objects.c.size).join(
+def _byte_range(values, size):
+    if len(values) != 1:
+        return None
+    match = re.fullmatch(r"bytes=([0-9]{0,10})-([0-9]{0,10})", values[0])
+    if match is None or not any(match.groups()):
+        return None
+    first, last = match.groups()
+    if not first:
+        return (max(0, size - int(last)), size - 1) if int(last) else None
+    start, end = int(first), min(int(last), size - 1) if last else size - 1
+    return (start, end) if start <= end else None
+
+
+def media(business_id, asset_id, session, db, store, request, *, head=False, download=False):
+    user_id = session.user.id
+    get_tenant(db, business_id, user_id, session.session_id)
+    lookup = select(objects.c.id, objects.c.digest, objects.c.size, assets.c.mime_type).join(
         assets, (assets.c.object_id == objects.c.id) & (assets.c.business_id == objects.c.business_id)
         & (assets.c.campaign_id == objects.c.campaign_id),
     ).where(assets.c.id == asset_id, assets.c.business_id == business_id, assets.c.deleted_at.is_(None),
-            objects.c.state == "sealed")).one_or_none()
+            objects.c.state == "sealed")
+    record = db.execute(lookup).one_or_none()
     db.rollback()
     if record is None:
         raise HTTPException(404, "Creative asset unavailable")
@@ -344,20 +383,44 @@ def media(business_id, asset_id, session, db, store, *, head=False, download=Fal
     headers = {"Content-Length": str(record.size), "X-Content-Type-Options": "nosniff",
                "Cross-Origin-Resource-Policy": "same-origin", "Cache-Control": "no-store"}
     if download:
-        headers["Content-Disposition"] = 'attachment; filename="marketpilot-demo.png"'
-    return Response(b"" if head else data, media_type="image/png", headers=headers)
+        suffix = "mp4" if record.mime_type == "video/mp4" else "png"
+        headers["Content-Disposition"] = f'attachment; filename="marketpilot-demo.{suffix}"'
+    if record.mime_type == "video/mp4":
+        # Revalidate after disk I/O and before returning any bytes, including Range responses.
+        get_tenant(db, business_id, user_id, session.session_id, for_write=True)
+        if db.execute(lookup).one_or_none() != record:
+            raise HTTPException(404, "Creative asset unavailable")
+        auth.recheck_locked_session(db, user_id, session.session_id)
+        db.rollback()
+        headers["Accept-Ranges"] = "bytes"
+        requested = request.headers.getlist("range")
+        if not head and requested and "if-range" not in request.headers:
+            bounds = _byte_range(requested, record.size)
+            if bounds is None:
+                return Response(status_code=416, headers={**headers, "Content-Length": "0", "Content-Range": f"bytes */{record.size}"})
+            first, last = bounds
+            headers.update({"Content-Range": f"bytes {first}-{last}/{record.size}", "Content-Length": str(last-first+1)})
+            return Response(data[first:last+1], status_code=206, media_type=record.mime_type, headers=headers)
+    return Response(b"" if head else data, media_type=record.mime_type, headers=headers)
 
 
-@router.get(asset_url + "/media", response_class=Response, responses={200: {"content": {"image/png": {}}}})
-def preview_asset(business_id: UUID, asset_id: UUID, session: CurrentSession, db: DatabaseSession, store: Store):
-    return media(business_id, asset_id, session, db, store)
+MEDIA_CONTENT = {"image/png": {}, "video/mp4": {}}
+
+
+@router.get(asset_url + "/media", response_class=Response, responses={
+    200: {"content": MEDIA_CONTENT}, 206: {"content": {"video/mp4": {}}}, 416: {"description": "Unsupported byte range"},
+})
+def preview_asset(business_id: UUID, asset_id: UUID, session: CurrentSession, db: DatabaseSession, store: Store, request: Request):
+    return media(business_id, asset_id, session, db, store, request)
 
 
 @router.head(asset_url + "/media", response_class=Response)
-def head_asset(business_id: UUID, asset_id: UUID, session: CurrentSession, db: DatabaseSession, store: Store):
-    return media(business_id, asset_id, session, db, store, head=True)
+def head_asset(business_id: UUID, asset_id: UUID, session: CurrentSession, db: DatabaseSession, store: Store, request: Request):
+    return media(business_id, asset_id, session, db, store, request, head=True)
 
 
-@router.get(asset_url + "/download", response_class=Response, responses={200: {"content": {"image/png": {}}}})
-def download_asset(business_id: UUID, asset_id: UUID, session: CurrentSession, db: DatabaseSession, store: Store):
-    return media(business_id, asset_id, session, db, store, download=True)
+@router.get(asset_url + "/download", response_class=Response, responses={
+    200: {"content": MEDIA_CONTENT}, 206: {"content": {"video/mp4": {}}}, 416: {"description": "Unsupported byte range"},
+})
+def download_asset(business_id: UUID, asset_id: UUID, session: CurrentSession, db: DatabaseSession, store: Store, request: Request):
+    return media(business_id, asset_id, session, db, store, request, download=True)

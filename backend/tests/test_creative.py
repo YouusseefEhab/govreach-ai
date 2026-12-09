@@ -20,9 +20,10 @@ from app.core.config import settings
 from app.core.database import Base
 from app.creative_media import DemoImageProvider, InvalidImage, normalize, synthetic_upload, visual
 from app.creative_storage import LocalAssetStore, StorageError
+from app.creative_video import Video, VideoExecutionUncertain
 from app.main import app
 from app.models import AuthSession, Campaign, Membership, SecurityAuditEvent
-from app.models.creative import jobs, objects, plans, reservations, variants
+from app.models.creative import job_inputs, jobs, objects, plans, reservations, variants
 from app.services import auth, creative
 from scripts.creative_manifest import build_manifest, orphaned_keys, verify_manifest
 from scripts.diagnostic_auth import DIAGNOSTIC_ORIGIN
@@ -78,6 +79,181 @@ def queue(client, path, options, key=None):
 def assert_empty(engine):
     with engine.connect() as connection:
         assert connection.execute(select(variants)).first() is None
+
+
+@pytest.fixture
+def video_plan(client, store, monkeypatch):
+    monkeypatch.setattr(settings, "creative_video_enabled", True)
+    path, english = create_plan(client)
+    saved = client.post(path + "-plans", json={"arabic_copy": ARABIC_COPY})
+    assert saved.status_code == 201
+    return path, {**english, "plan_id": saved.json()["id"], "locale": "ar-EG", "ratio": "9:16", "duration_seconds": 6}
+
+
+class FixtureVideo:
+    data = b"\x00\x00\x00\x18ftyp" + b"synthetic storage fixture"
+
+    def render(self, frames, ratio, seconds, job_id):
+        assert ratio == "9:16" and seconds == 6
+        assert all(frame.startswith(b"\x89PNG") for frame in frames) and frames[0] != frames[1]
+        return Video(self.data, 396, 704, 6000, 15, "h264")
+
+
+def test_video_private_ranges_review_and_digest_restore(client, test_engine, store, video_plan, tmp_path):
+    path, options = video_plan
+    denied = queue(client, path, {**options, "locale": "en"})
+    assert denied.status_code == 422
+    upload = client.post(path + "-uploads", content=(FIXTURES / "demo.png").read_bytes(),
+                         headers={"Content-Type": "image/png"})
+    assert upload.status_code == 201
+    options["input_asset_id"] = upload.json()["id"]
+    key = uuid4()
+    queued = queue(client, path, options, key)
+    assert queued.status_code == 202 and queued.json()["duration_seconds"] == 6
+    assert queue(client, path, options, key).json() == queued.json()
+    assert queue(client, path, {**options, "duration_seconds": 7}, key).status_code == 409
+    with test_engine.connect() as connection:
+        digest = connection.scalar(select(job_inputs.c.asset_digest))
+        assert digest == connection.scalar(select(objects.c.digest))
+        assert connection.scalar(select(reservations.c.work_units)) == 6
+
+    fake = FixtureVideo()
+    assert creative.process_one(test_engine, store, video_provider=fake)
+    [variant] = client.get(path + "-variants").json()
+    metadata = next(asset for asset in client.get(path + "-assets").json() if asset["id"] == variant["asset_id"])
+    assert (metadata["mime_type"], metadata["duration_ms"], metadata["width"], metadata["height"],
+            metadata["fps"], metadata["codec"], metadata["video_reference"]) == ("video/mp4", 6000, 396, 704, 15, "h264", False)
+    original = client.headers["X-Business-ID"]
+    preview = f"/api/v1/businesses/{original}/creative-assets/{variant['asset_id']}/media"
+    head = client.head(preview)
+    assert head.status_code == 200 and head.content == b""
+    assert int(head.headers["content-length"]) == len(fake.data)
+    for requested, expected in (("bytes=0-7", fake.data[:8]), ("bytes=8-", fake.data[8:]), ("bytes=-4", fake.data[-4:])):
+        partial = client.get(preview, headers={"Range": requested})
+        assert partial.status_code == 206 and partial.content == expected
+        assert partial.headers["accept-ranges"] == "bytes"
+        assert partial.headers["cache-control"] == "no-store"
+        assert partial.headers["x-content-type-options"] == "nosniff"
+        assert partial.headers["cross-origin-resource-policy"] == "same-origin"
+    for invalid in ("bytes=99-", "bytes=0-2,4-8", "bytes=-0", "bytes=2-1", "bytes=-"):
+        response = client.get(preview, headers={"Range": invalid})
+        assert response.status_code == 416
+        assert response.headers["content-range"] == f"bytes */{len(fake.data)}"
+    other = client.post("/api/v1/businesses", json={"display_name": "Other synthetic team"}).json()["id"]
+    assert client.get(preview.replace(original, other), headers={"Range": "bytes=0-7"}).status_code == 404
+    with TestClient(app, base_url=DIAGNOSTIC_ORIGIN) as anonymous:
+        assert anonymous.get(preview, headers={"Range": "bytes=0-7"}).status_code == 401
+    review = path + f"-variants/{variant['id']}/review"
+    assert client.patch(review, json={"decision": "approved", "expected_version": 0},
+                        headers={"Origin": "https://foreign.example.test"}).status_code == 403
+    assert client.patch(review, json={"decision": "approved", "expected_version": 0}).status_code == 200
+    assert client.patch(review, json={"decision": "rejected", "expected_version": 0}).status_code == 409
+    assert client.get(preview).content == fake.data
+
+    with test_engine.connect() as connection:
+        rows = connection.execute(select(objects.c.id, objects.c.digest, objects.c.size)
+                                  .where(objects.c.state == "sealed")).all()
+    manifest = build_manifest(rows, store)
+    assert sum(entry.get("mime_type") == "video/mp4" for entry in manifest) == 1
+    restored_root = tmp_path / "restored"
+    restored_root.mkdir(mode=0o700)
+    restored = LocalAssetStore(restored_root)
+    for ident, digest, size in rows:
+        restored.put(ident, store.read(ident, digest, size))
+    verify_manifest(rows, restored, manifest)
+    video_entry = next(entry for entry in manifest if entry.get("mime_type") == "video/mp4")
+    restored._path(UUID(video_entry["id"]), ".png").write_bytes(b"damaged video")
+    with pytest.raises(StorageError):
+        verify_manifest(rows, restored, manifest)
+
+
+def test_english_storyboard_uses_frozen_reviewed_copy_and_approved_image(client, test_engine, store, video_plan, provider):
+    path, options = video_plan
+    generated = client.post(path.removesuffix("/creative") + "/generate-text", json={})
+    assert generated.status_code == 201
+    english = next(item for item in generated.json()["contents"] if item["language"] == "english")
+    assert client.patch("/api/v1/contents/" + str(english["id"]), json={"review_status": "approved"}).status_code == 200
+    saved = client.post(path + "-plans", json={})
+    assert saved.status_code == 201 and saved.json()["english_video_copy_available"]
+    image_spec = {"plan_id": saved.json()["id"], "locale": "en", "ratio": "9:16"}
+    assert queue(client, path, image_spec).status_code == 202
+    assert creative.process_one(test_engine, store)
+    [image] = client.get(path + "-variants").json()
+    video_spec = {**image_spec, "duration_seconds": 6, "input_asset_id": image["asset_id"]}
+    assert queue(client, path, video_spec).status_code == 404
+    review = path + f"-variants/{image['id']}/review"
+    assert client.patch(review, json={"decision": "approved", "expected_version": 0}).status_code == 200
+    assert queue(client, path, video_spec).status_code == 202
+    assert client.patch("/api/v1/contents/" + str(english["id"]), json={"content": {"headline": "A newer draft"}}).status_code == 200
+    observed = []
+
+    def capture(snapshot, locale, ratio, source):
+        observed.append((snapshot["video_english_copy"], source is not None))
+        return DemoImageProvider().render(snapshot, locale, ratio, source)
+
+    assert creative.process_one(test_engine, store, render=capture, video_provider=FixtureVideo())
+    frozen = {"headline": english["content"]["headline"], "description": english["content"]["awareness_message"]}
+    assert observed == [(frozen, False), (frozen, True)]
+    assert [item["review_status"] for item in client.get(path + "-variants").json()] == ["draft", "approved"]
+    manual = {"english_video_copy": {"headline": "Weekend pastry box", "description": "Pick up your pastry box on Friday."}}
+    with test_engine.begin() as connection:
+        connection.execute(Membership.__table__.update().values(role="editor"))
+    assert client.post(path + "-plans", json=manual).status_code == 403
+    with test_engine.begin() as connection:
+        connection.execute(Membership.__table__.update().values(role="owner"))
+    accepted = client.post(path + "-plans", json=manual)
+    assert accepted.status_code == 201 and accepted.json()["english_video_copy_available"]
+
+
+@pytest.mark.parametrize("change", ["cancel", "expiry", "role", "sandbox_lost", "stale_fence"])
+def test_video_worker_does_not_publish_after_authorization_or_fence_loss(client, test_engine, store, video_plan, change, monkeypatch):
+    path, options = video_plan
+    ident = queue(client, path, options).json()["id"]
+
+    class Interrupted(FixtureVideo):
+        def render(self, frames, ratio, seconds, job_id):
+            if change == "cancel":
+                assert client.post(path + f"-jobs/{ident}/cancel").status_code == 200
+            elif change == "expiry":
+                now = auth.utc_now()
+                monkeypatch.setattr(auth, "utc_now", lambda: now + timedelta(hours=13))
+            elif change == "role":
+                with test_engine.begin() as connection:
+                    connection.execute(Membership.__table__.update().values(role="viewer"))
+            elif change == "sandbox_lost":
+                raise VideoExecutionUncertain
+            else:
+                with test_engine.begin() as connection:
+                    connection.execute(jobs.update().values(lease_until=auth.utc_now()-timedelta(seconds=1)))
+                assert not creative.process_one(test_engine, store)
+            return super().render(frames, ratio, seconds, job_id)
+
+    assert creative.process_one(test_engine, store, video_provider=Interrupted())
+    assert_empty(test_engine)
+    with test_engine.connect() as connection:
+        state = connection.scalar(select(jobs.c.state))
+        released = connection.scalar(select(reservations.c.released_at))
+    assert state == ("ambiguous" if change in {"sandbox_lost", "stale_fence"} else "canceled")
+    if change == "sandbox_lost":
+        assert released is None
+        assert client.post(path + f"-jobs/{ident}/retry", headers={"Idempotency-Key": str(uuid4())}).status_code == 409
+
+
+@pytest.mark.parametrize("limit", ["user_daily", "business_daily", "global_daily"])
+def test_video_quota_counts_seconds_and_preserves_image_budget(client, test_engine, video_plan, limit, monkeypatch):
+    path, options = video_plan
+    monkeypatch.setattr(settings, "creative_video_limits", settings.creative_video_limits.model_copy(update={limit: 11}))
+    if test_engine.dialect.name == "postgresql":
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            slots = [workers.submit(queue, client, path, options) for _ in range(2)]
+            results = [slot.result(timeout=8) for slot in slots]
+    else:
+        results = [queue(client, path, options), queue(client, path, options)]
+    assert sorted(item.status_code for item in results) == [202, 429]
+    without_duration = {key: value for key, value in options.items() if key != "duration_seconds"}
+    assert queue(client, path, without_duration).status_code == 202
+    with test_engine.connect() as connection:
+        assert sorted(connection.scalars(select(reservations.c.work_units)).all()) == [1, 6]
 
 
 def test_private_upload_generation_preview_review_and_deletion(client, test_engine, store):
