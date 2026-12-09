@@ -123,6 +123,13 @@ def test_review_history_migrates_the_last_decision_without_changing_approved_med
     assert client.get(base).json()["review_status"] == "approved"
     [event] = client.get(base + "/history").json()
     assert (event["version"], event["decision"], event["actor_id"], event["historical"]) == (4, "approved", str(actor), True)
+    [retained] = client.get(path + "-variants").json()
+    assert retained["plan_revision"] == 1 and retained["media_available"]
+    asset_url = f"/api/v1/businesses/{client.headers['X-Business-ID']}/creative-assets/{retained['asset_id']}/media"
+    png = client.get(asset_url)
+    assert png.status_code == 200 and png.headers["content-type"] == "image/png"
+    assert png.content.startswith(b"\x89PNG\r\n\x1a\n") and sha256(png.content).hexdigest() == digest
+    assert client.head(asset_url).headers["content-length"] == str(len(png.content))
 
 
 def test_owner_revision_creates_a_new_version_and_scoped_comparison(client, test_engine, store):
@@ -175,6 +182,7 @@ def test_owner_revision_creates_a_new_version_and_scoped_comparison(client, test
     comparison = client.get(path + "-compare", params=params)
     assert comparison.status_code == 200
     assert comparison.headers["cache-control"] == "no-store"
+    assert (comparison.json()["left"]["plan_revision"], comparison.json()["right"]["plan_revision"]) == (1, 2)
     assert {"locale", "ratio", "plan_revision", "review_status", "rendered_media"} <= set(comparison.json()["changes"])
     assert "digest" not in comparison.text and "objective" not in comparison.text
     other_campaign, other_options = create_plan(client)
@@ -236,6 +244,7 @@ def test_video_private_ranges_review_and_digest_restore(client, test_engine, sto
     fake = FixtureVideo()
     assert creative.process_one(test_engine, store, video_provider=fake)
     [variant] = client.get(path + "-variants").json()
+    assert variant["plan_revision"] == 2 and variant["media_available"]
     detail = client.get(f"{path}-variants/{variant['id']}").json()
     assert [(scene["number"], scene["start_ms"], scene["duration_ms"]) for scene in detail["scenes"]] == [(1, 0, 3000), (2, 3000, 3000)]
     assert all((scene["headline"], scene["caption"]) == (ARABIC_COPY["headline"], ARABIC_COPY["description"])
@@ -249,6 +258,7 @@ def test_video_private_ranges_review_and_digest_restore(client, test_engine, sto
     preview = f"/api/v1/businesses/{original}/creative-assets/{variant['asset_id']}/media"
     head = client.head(preview)
     assert head.status_code == 200 and head.content == b""
+    assert head.headers["content-type"] == "video/mp4"
     assert int(head.headers["content-length"]) == len(fake.data)
     for requested, expected in (("bytes=0-7", fake.data[:8]), ("bytes=8-", fake.data[8:]), ("bytes=-4", fake.data[-4:])):
         partial = client.get(preview, headers={"Range": requested})
@@ -284,6 +294,7 @@ def test_video_private_ranges_review_and_digest_restore(client, test_engine, sto
         restored.put(ident, store.read(ident, digest, size))
     verify_manifest(rows, restored, manifest)
     video_entry = next(entry for entry in manifest if entry.get("mime_type") == "video/mp4")
+    assert (store.root / f"{UUID(video_entry['id']).hex}.png").read_bytes() == fake.data
     restored._path(UUID(video_entry["id"]), ".png").write_bytes(b"damaged video")
     with pytest.raises(StorageError):
         verify_manifest(rows, restored, manifest)

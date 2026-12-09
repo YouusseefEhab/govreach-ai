@@ -2,7 +2,7 @@ import type {
   AccountConfirmation, AccountRequest, Business, Campaign, CampaignCreate, CampaignUpdate,
   ContentUpdate, GeneratedContent, SavedTextGeneration, Session, TextGenerationRequest,
   CreativeAsset, CreativeComparison, CreativeJob, CreativeJobInput, CreativePlan, CreativePlanInput,
-  CreativeReviewDecision, CreativeReviewEvent, CreativeVariant, CreativeVariantDetail,
+  CreativeReviewDecision, CreativeReviewEvent, CreativeVariant, CreativeVariantDetail, CreativeVariantListing,
 } from '../types/api'
 
 const v1 = '/api/v1'
@@ -133,7 +133,7 @@ export function sessionApi(access: SessionAccess) {
             plans: (signal?: AbortSignal) => scoped<CreativePlan[]>(`${base}-plans`, { signal }),
             jobs: (signal?: AbortSignal) => scoped<CreativeJob[]>(`${base}-jobs`, { signal }),
             assets: (signal?: AbortSignal) => scoped<CreativeAsset[]>(`${base}-assets`, { signal }),
-            variants: (signal?: AbortSignal) => scoped<CreativeVariant[]>(`${base}-variants`, { signal }),
+            variants: (signal?: AbortSignal) => scoped<CreativeVariantListing[]>(`${base}-variants`, { signal }),
             variant: (id: string, signal?: AbortSignal) =>
               scoped<CreativeVariantDetail>(`${base}-variants/${encodeURIComponent(id)}`, { signal }),
             reviewHistory: (id: string, before?: number, signal?: AbortSignal) =>

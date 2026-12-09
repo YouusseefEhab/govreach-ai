@@ -110,6 +110,12 @@ CI exercises only local template media and fake text and mail.
 
 ## Advanced review
 
+Restart the backend after updating the checkout, even when Vite has already
+loaded the new frontend. Check `https://127.0.0.1:8444/ready` for schema readiness.
+The `/health` response only confirms that a process is answering requests.
+An older API can still serve private previews and basic review while the
+frontend waits for the current backend to support inspection and comparison.
+
 Open **Inspect version** on a completed draft. Video storyboard cards show
 the saved plan copy, palette, reference image and planned timing. Select a
 scene to seek the private video and capture a rendered still in the browser.
@@ -153,7 +159,9 @@ environment. This profile supports no real-user media.
 Keep the writer and cleanup worker stopped while taking a media manifest.
 `scripts.creative_manifest.build_manifest` verifies each sealed object's
 UUID, size and SHA-256 against the private volume and marks MP4 entries
-with their media type. Keep the private UUID filenames intact for both formats.
+with their media type. Both formats use the legacy hex UUID and `.png` suffix
+on disk. The media endpoint supplies the catalog MIME type. Keep the private
+filenames intact for both formats.
 Encrypt those immutable
 files and the manifest independently of the PostgreSQL archive. Keep an
 authenticated receipt linking the manifest, database dump and revision.

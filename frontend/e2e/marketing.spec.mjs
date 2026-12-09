@@ -332,6 +332,20 @@ test('Arabic image queues only when the selected plan has Arabic copy', async ({
   await expect(button(page, 'Queue image')).toBeDisabled()
 })
 
+async function useLegacyCreativeList(page) {
+  await page.route(/\/creative-variants$/, async (route) => {
+    const response = await route.fetch({ maxRedirects: 0 })
+    if (!response.ok()) return route.fulfill({ response })
+    const rows = await response.json()
+    await route.fulfill({ response, json: rows.map(({ id, asset_id, job_id, review_status, review_version, created_at, locale, ratio }) =>
+      ({ id, asset_id, job_id, review_status, review_version, created_at, locale, ratio })) })
+  })
+  await page.reload()
+  await button(page, 'Creative').click()
+  await expect(page.getByText('Advanced review requires the current backend.', { exact: false })).toBeVisible()
+  await expect(button(page, 'Inspect version')).toHaveCount(0)
+}
+
 test('Arabic synthetic video plays and seeks over private HTTPS ranges', async ({ page, request }) => {
   test.skip(process.env.MARKETPILOT_TEST_VIDEO !== '1', 'requires the pinned FFmpeg sandbox')
   await signIn(page, 'creative-owner')
@@ -359,9 +373,10 @@ test('Arabic synthetic video plays and seeks over private HTTPS ranges', async (
   await expect(button(page, 'Queue video')).toBeEnabled()
   await page.getByLabel('Language', { exact: true }).selectOption('ar-EG')
   await page.getByLabel('Aspect ratio').selectOption('9:16')
+  await page.getByLabel('Duration (seconds)').fill('10')
   const [admitted] = await Promise.all([responseFor(page, 'POST', jobs), button(page, 'Queue video').click()])
   expect(admitted.status()).toBe(202)
-  expect(admitted.request().postDataJSON()).toMatchObject({ duration_seconds: 6, locale: 'ar-EG', ratio: '9:16' })
+  expect(admitted.request().postDataJSON()).toMatchObject({ duration_seconds: 10, locale: 'ar-EG', ratio: '9:16' })
   const job = await admitted.json()
   const worked = await request.post('/__e2e/creative/step', { headers: { 'X-MarketPilot-E2E': token } })
   expect(worked.ok()).toBe(true)
@@ -369,7 +384,7 @@ test('Arabic synthetic video plays and seeks over private HTTPS ranges', async (
   expect(await finished.json()).toMatchObject({ state: 'completed' })
   const preview = page.getByLabel('Silent synthetic video preview')
   await expect(preview).toBeVisible({ timeout: 12_000 })
-  await expect.poll(() => preview.evaluate((video) => video.duration)).toBe(6)
+  await expect.poll(() => preview.evaluate((video) => video.duration)).toBe(10)
   const measured = await preview.evaluate((video) => ({ width: video.videoWidth, height: video.videoHeight }))
   expect(measured).toEqual({ width: 396, height: 704 })
   await preview.evaluate((video) => { video.currentTime = 4 })
@@ -395,13 +410,18 @@ test('Arabic synthetic video plays and seeks over private HTTPS ranges', async (
   await expect(inspector.getByRole('img', { name: 'Rendered still from scene 2' })).toBeVisible()
   const inspectedOutput = inspector.getByLabel('Inspected creative output')
   await expect(inspectedOutput).toBeFocused()
-  expect(await inspectedOutput.evaluate((video) => video.paused && video.currentTime >= 2.9)).toBe(true)
+  expect(await inspectedOutput.evaluate((video) => video.paused && video.currentTime >= 4.9)).toBe(true)
   await button(page, 'ع').click()
   await expect(page.locator('html')).toHaveAttribute('dir', 'rtl')
   const arabicInspector = page.getByRole('region', { name: 'فحص الإصدار' })
   await expect(arabicInspector.getByRole('heading', { name: 'المشهد 2' })).toBeVisible()
   await expect(arabicInspector.locator('[lang="ar-EG"][dir="rtl"]').last()).toContainText('Cairo 24')
   await button(page, 'EN').click()
+  await useLegacyCreativeList(page)
+  await expect.poll(() => preview.evaluate((video) => video.duration)).toBe(10)
+  const retainedCard = page.locator('.creative__variant')
+  await expect(retainedCard.getByText(/^Approved\s*·/)).toBeVisible()
+  await expect(retainedCard.getByText('Plan revision 2', { exact: true })).toBeVisible()
   await signOut(page)
   await expect(preview).toHaveCount(0)
 })
@@ -461,6 +481,16 @@ test('owner keeps an approved version while requesting, rendering and comparing 
   await expect(compare.getByRole('img', { name: 'Version A' })).toBeVisible()
   await expect(compare.getByRole('img', { name: 'Version B' })).toBeVisible()
   await expect(compare.getByText('Rendered files differ')).toBeVisible()
+  await expect(compare.getByRole('combobox', { name: 'Version A', exact: true }).locator('option:checked')).toHaveText(/Plan revision 1/)
+  await expect(compare).not.toContainText('NaN')
+  await useLegacyCreativeList(page)
+  await expect(page.locator('.creative__variant').getByRole('img')).toHaveCount(2)
+  await expect(page.locator('.creative__variant').getByText(/^Approved\s*·/)).toHaveCount(1)
+  await expect(page.getByRole('region', { name: 'Compare versions' })).toHaveCount(0)
+  await page.route(/\/creative-jobs$/, (route) => route.request().method() === 'POST'
+    ? route.fulfill({ status: 429, json: { detail: 'Daily creative quota reached' } }) : route.fallback())
+  await button(page, 'Queue image').click()
+  await expect(page.getByRole('alert')).toHaveText('The creative quota or storage limit has been reached.')
 })
 
 test('marketing CRUD, bilingual generation, review and history persist across reload', async ({ page }) => {

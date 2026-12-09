@@ -5,6 +5,7 @@ import { useLanguage } from '../hooks/useLanguage'
 import { ApiError } from '../services/api'
 import { useTenant } from '../hooks/useBusiness'
 import type { CreativeReviewEvent, CreativeScene, CreativeVariant, CreativeVariantDetail } from '../types/api'
+import { formatPlanRevision } from '../utils/creativeVariants'
 import ApiNotice from './ApiNotice'
 
 type Endpoints = ReturnType<ReturnType<typeof useTenant>['api']['creative']>
@@ -20,7 +21,9 @@ export function CreativePreview({ variant, preview, label, player, preload = 'me
 }) {
   const { t } = useLanguage()
   const [failed, setFailed] = useState(false)
-  if (!variant.media_available || failed) return <p role="status">{t('creative.mediaUnavailable')}</p>
+  if (!variant.media_available || failed || (variant.mime_type !== 'image/png' && variant.mime_type !== 'video/mp4')) {
+    return <p role="status">{t('creative.mediaUnavailable')}</p>
+  }
   return variant.mime_type === 'video/mp4'
     ? <video ref={player} src={preview(variant.asset_id)} aria-label={label ?? t('creative.videoPreview')}
         controls playsInline disablePictureInPicture disableRemotePlayback preload={preload} onLoadedMetadata={() => onPlayable?.(true)}
@@ -35,18 +38,19 @@ function useReviewFormatting() {
   const locale = lang === 'ar' ? 'ar-EG' : 'en'
   const date = new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' })
   const number = new Intl.NumberFormat(locale)
+  const revision = (value: unknown) => formatPlanRevision(value, number, t('creative.planRevisionUnknown'))
   return {
-    t, date,
+    t, date, revision,
     seconds: (ms: number) => t('creative.seconds').replace('{seconds}', number.format(ms / 1000)),
-    label: (version: CreativeVariant) => [t('creative.plan') + ' ' + number.format(version.plan_revision),
+    label: (version: CreativeVariant) => [t('creative.plan') + ' ' + revision(version.plan_revision),
       version.locale, version.ratio, date.format(new Date(version.created_at)), version.id.slice(0, 8)].join(' · '),
   }
 }
 
 function VersionFacts({ version }: { version: CreativeVariantDetail }) {
-  const { t, date, seconds } = useReviewFormatting()
+  const { t, date, seconds, revision } = useReviewFormatting()
   const facts = [
-    ['camp.col.language', version.locale], ['creative.ratio', version.ratio], ['creative.plan', version.plan_revision],
+    ['camp.col.language', version.locale], ['creative.ratio', version.ratio], ['creative.plan', revision(version.plan_revision)],
     ['creative.reviewStatus', t(`creative.${version.review_status}`)], ['creative.theme', t(`creative.${version.theme}`)],
   ] as const
   return <>

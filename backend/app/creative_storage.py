@@ -10,6 +10,8 @@ from uuid import UUID
 
 
 MAX_BYTES = 10 * 1024 * 1024
+# Both PNG and MP4 catalog objects retain this opaque legacy suffix. The catalog supplies the MIME type.
+BLOB_SUFFIX = ".png"
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -55,7 +57,7 @@ class LocalAssetStore:
     def put(self, key: UUID, data: bytes) -> tuple[str, int]:
         if not 0 < len(data) <= MAX_BYTES:
             raise StorageError
-        staged, canonical = self._path(key, ".stage"), self._path(key, ".png")
+        staged, canonical = self._path(key, ".stage"), self._path(key, BLOB_SUFFIX)
         try:
             fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
             with os.fdopen(fd, "wb") as handle:
@@ -78,7 +80,7 @@ class LocalAssetStore:
     def read(self, key: UUID, digest: str, size: int) -> bytes:
         if not 0 < size <= MAX_BYTES:
             raise StorageError
-        path = self._path(key, ".png")
+        path = self._path(key, BLOB_SUFFIX)
         try:
             before = path.lstat()
             if not _plain(before) or not stat.S_ISREG(before.st_mode) or before.st_size != size:
@@ -96,7 +98,7 @@ class LocalAssetStore:
 
     def delete(self, key: UUID) -> None:
         try:
-            for suffix in (".stage", ".png"):
+            for suffix in (".stage", BLOB_SUFFIX):
                 path = self._path(key, suffix)
                 try:
                     info = path.lstat()

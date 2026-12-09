@@ -6,12 +6,13 @@ import { ApiError } from '../services/api'
 import type { Campaign, CreativeJobInput, CreativeLocale, CreativePlan, CreativeRatio, CreativeReviewEvent, CreativeVariant } from '../types/api'
 import ApiNotice from './ApiNotice'
 import { CreativeComparison, CreativeInspector, CreativePreview } from './CreativeReview'
+import { formatPlanRevision, resolveCreativeVariants, supportsCreativeReview } from '../utils/creativeVariants'
 
 export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) {
   const { api, canEdit, isOwner } = useTenant()
   const { memberships } = useBusiness()
   const { refetch: refreshMemberships } = memberships
-  const { t } = useLanguage()
+  const { t, lang } = useLanguage()
   const qc = useQueryClient()
   const endpoints = api.creative(campaign.id)
   const query = ['creative', campaign.id]
@@ -109,6 +110,10 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
   const renderVideo = videoEnabled && video
   const englishVideoMissing = renderVideo && locale === 'en' && !planDetails?.english_video_copy_available
   const mediaById = new Map(assets.data?.map((item) => [item.id, item]))
+  const listed = variants.data ?? []
+  const versions = resolveCreativeVariants(listed, mediaById, jobs.data ?? [], plans.data ?? [])
+  const advancedReview = listed.every(supportsCreativeReview)
+  const revisionNumber = new Intl.NumberFormat(lang === 'ar' ? 'ar-EG' : 'en')
   const inputs = assets.data?.filter((item) => renderVideo ? item.video_reference : item.kind === 'upload') ?? []
   const reference = inputs.some((item) => item.id === asset) ? asset : ''
   const ownerCopyEnabled = isOwner && videoEnabled && campaign.language !== 'arabic'
@@ -245,8 +250,10 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
           )}
         </>}
         {pending && <p role="status">{t('common.loading')}</p>}
-        {error && <ApiNotice error={error.cause} fallback={error.fallback ??
-          (error.cause instanceof ApiError && error.cause.status === 409 ? 'creative.conflict' : 'creative.failed')} />}
+        {error && <ApiNotice error={error.cause}
+          statusKey={error.cause instanceof ApiError && error.cause.status === 429 ? 'creative.limitReached' : undefined}
+          fallback={error.fallback ??
+            (error.cause instanceof ApiError && error.cause.status === 409 ? 'creative.conflict' : 'creative.failed')} />}
         <h3>{t('creative.jobs')}</h3>
         <ul className="stack" aria-live="polite">
           {jobs.data?.map((job) => <li key={job.id} className="row">
@@ -262,26 +269,30 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
             )}
           </li>)}
         </ul>
+        {!advancedReview && <p role="status">{t('creative.reviewServerUpdate')}</p>}
         <div className="creative__previews">
-          {variants.data?.map((item) => {
+          {versions.map((item) => {
             return <article className="card creative__variant" key={item.id} data-ratio={item.ratio}>
-              <CreativePreview variant={item} preview={endpoints.preview} />
+              {!advancedReview && assets.isPending
+                ? <p role="status">{t('common.loading')}</p>
+                : <CreativePreview variant={item} preview={endpoints.preview} />}
               <p>{t(`creative.${item.review_status}`)} · <bdi>{item.locale} / {item.ratio}</bdi></p>
+              <p className="muted">{t('creative.plan')} <bdi>{formatPlanRevision(item.plan_revision, revisionNumber, t('creative.planRevisionUnknown'))}</bdi></p>
               {item.source_variant_id && <p className="muted">{t('creative.revisionOf')} <bdi>{item.source_variant_id.slice(0, 8)}</bdi></p>}
               <div className="row">
-                <button type="button" className="btn btn-ghost btn-sm" aria-expanded={inspected === item.id}
+                {advancedReview && <button type="button" className="btn btn-ghost btn-sm" aria-expanded={inspected === item.id}
                   aria-controls={inspected === item.id ? `creative-inspection-${item.id}` : undefined}
                   onClick={(event) => {
                     inspectionTrigger.current = event.currentTarget
                     inspect(inspected === item.id ? '' : item.id)
-                  }}>{t('creative.inspect')}</button>
+                  }}>{t('creative.inspect')}</button>}
                 {isOwner && item.media_available && (['approved', 'rejected'] as const).map((decision) => (
                   <button key={decision} type="button" className="btn btn-ghost btn-sm"
                     disabled={pending || item.review_status === decision || item.review_status === 'approved'}
                     onClick={() => void action((signal) => endpoints.review(item, decision, signal))}
                   >{t(decision === 'approved' ? 'det.approve' : 'det.reject')}</button>
                 ))}
-                {canEdit && (
+                {canEdit && item.plan_id && (
                   <button type="button" className="btn btn-ghost btn-sm" disabled={pending} onClick={() => {
                     setRevision(null)
                     reuseSettings(item)
@@ -291,7 +302,7 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
             </article>
           })}
         </div>
-        {inspected && <CreativeInspector key={inspected} campaignId={campaign.id} variantId={inspected}
+        {advancedReview && inspected && <CreativeInspector key={inspected} campaignId={campaign.id} variantId={inspected}
           endpoints={endpoints} canEdit={canEdit} isOwner={isOwner} pending={pending} onClose={() => {
             inspect('')
             inspectionTrigger.current?.focus()
@@ -302,7 +313,7 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
             setRevision(event)
             planSelector.current?.focus()
           }} />}
-        {(variants.data?.length ?? 0) > 1 && <CreativeComparison campaignId={campaign.id} variants={variants.data ?? []}
+        {advancedReview && versions.length > 1 && <CreativeComparison campaignId={campaign.id} variants={versions}
           endpoints={endpoints} />}
       </div>
     </section>

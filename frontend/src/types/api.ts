@@ -188,8 +188,8 @@ export interface CreativeVariant {
   ratio: CreativeRatio
   created_at: string
   plan_id: string
-  plan_revision: number
-  mime_type: CreativeAsset['mime_type']
+  plan_revision: number | null
+  mime_type: CreativeAsset['mime_type'] | null
   width: number
   height: number
   duration_seconds: number | null
@@ -198,6 +198,9 @@ export interface CreativeVariant {
   revision_request_id: string | null
   source_variant_id: string | null
 }
+type CreativeVariantIdentity = Pick<CreativeVariant,
+  'id' | 'job_id' | 'asset_id' | 'review_status' | 'review_version' | 'locale' | 'ratio' | 'created_at'>
+export type CreativeVariantListing = CreativeVariantIdentity & Partial<CreativeVariant>
 export interface CreativeScene {
   number: number
   start_ms: number
