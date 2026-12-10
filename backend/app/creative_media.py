@@ -5,13 +5,16 @@ from io import BytesIO
 import json
 from pathlib import Path
 import sys
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from unicodedata import category, name
 
 from arabic_reshaper import reshape
 from bidi import get_display
 from bidi.algorithm import get_display as get_rtl_display
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+if TYPE_CHECKING:
+    from app.creative_background import BackgroundFrame
 
 
 ROOT = Path(__file__).resolve().parent
@@ -135,46 +138,67 @@ def arabic_copy_available(snapshot):
     return snapshot.get("version") == 2 and snapshot.get("arabic_copy") is not None
 
 
+def _template_background(theme: str, size: tuple[int, int]) -> Image.Image:
+    width, height = size
+    base, accent = PALETTES[theme]
+    image = Image.new("RGB", size, base)
+    ImageDraw.Draw(image).rounded_rectangle((30, 30, width-30, height-30), radius=26, fill=accent)
+    return image
+
+
+def _fit_background(background: "BackgroundFrame", size: tuple[int, int]) -> Image.Image:
+    frame = Image.frombytes("RGB", background.size, background.pixels)
+    cropped = ImageOps.fit(frame, size, method=Image.Resampling.LANCZOS)
+    # Keep white application-rendered copy legible even over a fully white frame.
+    return Image.blend(cropped, Image.new("RGB", size), 0.6)
+
+
+def compose_creative(
+    snapshot: dict, locale: str, ratio: str, source: bytes | None, *, background: "BackgroundFrame | None" = None,
+) -> bytes:
+    """Compose trusted application copy and the optional fixture on a template or RGB background."""
+    size = SIZES[ratio]
+    width, height = size
+    image = _template_background(snapshot["theme"], size) if background is None else _fit_background(background, size)
+    draw = ImageDraw.Draw(image)
+    if source is not None:
+        with Image.open(BytesIO(source), formats=["PNG"]) as fixture:
+            tile = ImageOps.fit(fixture, (width-100, height//4))
+            image.paste(tile, (50, 48))
+    small = font_at(20)
+    ar = locale == "ar-EG"
+    anchor = "ra" if ar else "la"
+    x = width-MARGIN if ar else MARGIN
+    y = height//3
+    if ar:
+        if not arabic_copy_available(snapshot):
+            raise InvalidImage
+        layout = copy_layout(draw, snapshot["arabic_copy"], width, height, rtl=True)
+    elif snapshot.get("video_template"):
+        layout = copy_layout(draw, snapshot["video_english_copy"], width, height, rtl=False)
+    else:
+        font = font_at(max(23, width // 21))
+        available = width - 2 * MARGIN
+        names = wrap(draw, snapshot["business_name"], font, available)
+        if len(names) > 2 or any(draw.textlength(visual(line), font=font) > available for line in names):
+            names = ["Promotional design"]
+        layout = [(visual(line), font, font.size + 7) for line in names]
+        offer = wrap(draw, snapshot["offer"], small, available)
+        if len(offer) <= 3 and all(draw.textlength(visual(line), font=small) <= available for line in offer):
+            layout.extend((visual(line), small, small.size + 5) for line in offer)
+    for line, font, step in layout:
+        draw.text((x, y), line, font=font, fill="white", anchor=anchor)
+        y += step
+    label = "نموذج تجريبي • اعرف المزيد" if ar else "SYNTHETIC DEMO • Learn more"
+    draw.text((x, height-80), visual(label, rtl=ar), font=small, fill="white", anchor=anchor)
+    output = BytesIO()
+    image.save(output, "PNG")
+    return output.getvalue()
+
+
 class DemoImageProvider:
     def render(self, snapshot: dict, locale: str, ratio: str, source: bytes | None) -> bytes:
-        width, height = SIZES[ratio]
-        background, accent = PALETTES[snapshot["theme"]]
-        image = Image.new("RGB", (width, height), background)
-        draw = ImageDraw.Draw(image)
-        draw.rounded_rectangle((30, 30, width-30, height-30), radius=26, fill=accent)
-        if source is not None:
-            with Image.open(BytesIO(source), formats=["PNG"]) as fixture:
-                tile = ImageOps.fit(fixture, (width-100, height//4))
-                image.paste(tile, (50, 48))
-        small = font_at(20)
-        ar = locale == "ar-EG"
-        anchor = "ra" if ar else "la"
-        x = width-MARGIN if ar else MARGIN
-        y = height//3
-        if ar:
-            if not arabic_copy_available(snapshot):
-                raise InvalidImage
-            layout = copy_layout(draw, snapshot["arabic_copy"], width, height, rtl=True)
-        elif snapshot.get("video_template"):
-            layout = copy_layout(draw, snapshot["video_english_copy"], width, height, rtl=False)
-        else:
-            font = font_at(max(23, width // 21))
-            available = width - 2 * MARGIN
-            names = wrap(draw, snapshot["business_name"], font, available)
-            if len(names) > 2 or any(draw.textlength(visual(line), font=font) > available for line in names):
-                names = ["Promotional design"]
-            layout = [(visual(line), font, font.size + 7) for line in names]
-            offer = wrap(draw, snapshot["offer"], small, available)
-            if len(offer) <= 3 and all(draw.textlength(visual(line), font=small) <= available for line in offer):
-                layout.extend((visual(line), small, small.size + 5) for line in offer)
-        for line, font, step in layout:
-            draw.text((x, y), line, font=font, fill="white", anchor=anchor)
-            y += step
-        label = "نموذج تجريبي • اعرف المزيد" if ar else "SYNTHETIC DEMO • Learn more"
-        draw.text((x, height-80), visual(label, rtl=ar), font=small, fill="white", anchor=anchor)
-        output = BytesIO()
-        image.save(output, "PNG")
-        return output.getvalue()
+        return compose_creative(snapshot, locale, ratio, source)
 
 
 if __name__ == "__main__":
