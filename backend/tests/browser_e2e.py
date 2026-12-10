@@ -18,7 +18,7 @@ import uvicorn
 from alembic import command
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import delete, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -31,12 +31,15 @@ from app.core.database import get_db
 from app.core.config import settings
 from app.core.mail_crypto import MailKeys
 from app.core.security import hash_password
+from app.creative_local_image import profile_digest
 from app.creative_storage import LocalAssetStore
 from app.main import app
 from app.models import AuthSession, Business, Campaign, Membership, User
+from app.models.creative import reservations
 from app.providers.gemini import get_text_provider
 from app.providers.text import GenerationError
 from app.services.auth import resolve_session
+from app.services import creative
 from app.services.creative import process_one as process_creative
 from app.services.mail_outbox import process_one
 from postgres_integration import TEST_DATABASE, TEST_URL_ENV, require_test_connection
@@ -194,6 +197,12 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
     with engine.connect() as connection:
         revision = MigrationContext.configure(connection).get_current_revision()
         assert revision == ScriptDirectory.from_config(config).get_current_head()
+        business_id = connection.scalar(select(Business.id).where(Business.display_name == "Shared Bakery"))
+    digest = profile_digest()
+    monkeypatch.setattr(settings, "creative_image_backend", "local_fake")
+    monkeypatch.setattr(settings, "creative_local_image_business_id", business_id)
+    monkeypatch.setattr(creative, "verified_profile", lambda _: digest)
+    monkeypatch.setattr(creative, "verify_demo_database", lambda connection: require_test_connection(connection, schema))
 
     dist = tmp_path / "dist"
     env = {**os.environ}
@@ -234,6 +243,14 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
                         with engine.connect() as checked:
                             require_test_connection(checked, schema)
                         payload = {"processed": process_creative(engine, creative_store)}
+                    if path == "/__e2e/creative/local-image":
+                        with engine.connect() as checked:
+                            require_test_connection(checked, schema)
+                            reservation = checked.execute(select(reservations).where(
+                                reservations.c.job_id == UUID(req.query_params["job"]),
+                            )).mappings().one()
+                        payload = {"profiled": reservation["local_image_profile_digest"] == digest,
+                                   "released": reservation["released_at"] is not None}
                     if path == "/__e2e/revoke-membership" and req.method == "POST":
                         business_id = UUID((await req.json())["business_id"])
                         with Session(engine) as db, db.begin():

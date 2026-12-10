@@ -283,7 +283,13 @@ def invalidate_credentials(connection) -> dict[str, int]:
                 finished_at = clock_timestamp(), fence = NULL, lease_until = NULL
             WHERE state IN ('queued', 'running')
         """)
-    return {"revoked_sessions": revoked, "invalidated_links": consumed, "disabled_users": disabled, "held_mail": held_mail}
+        # The global local-image slot may still represent a live process on the old host.
+        held_images = connection.execute("""
+            SELECT count(*) FROM public.creative_reservations
+            WHERE local_image_profile_digest IS NOT NULL AND slot_at IS NOT NULL AND released_at IS NULL
+        """).fetchone()[0]
+    return {"revoked_sessions": revoked, "invalidated_links": consumed, "disabled_users": disabled,
+            "held_mail": held_mail, "held_local_images": held_images}
 
 
 def restore(target: Target, archive: Path, digest: str, source_system_id: str, recipient: Path, key: Path) -> dict:

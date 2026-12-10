@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from typing import Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -13,6 +14,7 @@ from sqlalchemy.engine import URL
 from app.core.mail_crypto import MailUnavailable, load_mail_keys
 from app.core.recovery_guard import PILOT_SCHEMA_REVISION
 from app.core.security import normalize_email, validate_mailbox
+from app.creative_local_image import LocalImageUnavailable, require_demo_settings
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -107,6 +109,9 @@ class Settings(BaseSettings):
     creative_demo_enabled: bool = False
     creative_storage_root: Path | None = None
     creative_limits: CreativeLimits = CreativeLimits()
+    creative_image_backend: Literal["pillow", "local_fake"] = "pillow"
+    creative_local_image_profile: str | None = None
+    creative_local_image_business_id: UUID | None = None
     creative_video_enabled: bool = False
     creative_video_limits: CreativeLimits = CreativeLimits(user_daily=30, business_daily=60, global_daily=120,
                                                           user_active=1, business_active=1, global_active=2)
@@ -161,6 +166,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_profile(self):
+        if self.creative_image_backend == "local_fake":
+            try:
+                require_demo_settings(self)
+            except LocalImageUnavailable as error:
+                raise ValueError(str(error)) from None
         if self.creative_video_enabled and (
             self.app_env != "development" or not self.creative_demo_enabled or self.auth_registration_enabled
         ):

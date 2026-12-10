@@ -2,7 +2,7 @@
 
 `GET /health` is lightweight liveness. `GET /ready` returns only `ready` or
 `unavailable` and HTTP 503 on failure. It checks the database, exact
-`4d3b0b857a12` revision, PostgreSQL recovery hold, essential storage and the
+`63f0a8de2b17` revision, PostgreSQL recovery hold, essential storage and the
 pilot API role and mail keyring. It uses a read-only PostgreSQL transaction
 with a statement timeout. The supplied Nginx template returns 404 for
 `/ready` on the client listener. Run the internal probe from the verified

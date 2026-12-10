@@ -8,18 +8,28 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from time import monotonic
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.recovery_guard import require_released_database
-from app.creative_media import REFERENCE_MAX_BYTES, InvalidImage, arabic_copy_available, normalize, validate_arabic_copy, validate_copy
+from app.creative_background import MAX_SEED, BackgroundRequest, VisualPalette, VisualSubject
+from app.creative_local_image import (
+    LocalImageCanceled, LocalImageFailed, LocalImageUnavailable, LocalImageUncertain,
+    render_fake, verified_profile, verify_demo_database,
+)
+from app.creative_media import (
+    REFERENCE_MAX_BYTES, InvalidImage, arabic_copy_available, compose_creative, normalize, validate_arabic_copy, validate_copy,
+)
 from app.creative_storage import AssetStore, StorageError
 from app.creative_video import DockerSandbox, InvalidVideo, TemplateVideoProvider, VideoExecutionUncertain, VideoProvider
-from app.models.creative import assets, job_inputs, jobs, objects, plans, quota, reservations, reviews, revision_links, variants
+from app.models.creative import (
+    ACTIVE_LOCAL_IMAGE_SLOT, assets, job_inputs, jobs, objects, plans, quota, reservations, reviews, revision_links, variants,
+)
 from app.providers.text import GenerationError
 from app.repositories.campaign import get_campaign_for_update
 from app.repositories.generated_content import recent_approved_contents
@@ -39,6 +49,36 @@ class ArabicCopyRequired(Exception):
 
 def scoped(table, business_id, campaign_id):
     return table.c.business_id == business_id, table.c.campaign_id == campaign_id
+
+
+def _available_image_profile(db):
+    if settings.creative_image_backend == "pillow":
+        return None
+    digest = verified_profile(settings)
+    verify_demo_database(db.connection())
+    return digest
+
+
+def _admission_profile(db, scope, options, retry_of):
+    if options.duration_seconds is not None or options.input_asset_id is not None:
+        return None
+    try:
+        if retry_of is not None:
+            original = db.execute(select(reservations.c.local_image_profile_digest).where(
+                *scoped(reservations, *scope), reservations.c.job_id == retry_of,
+            )).one_or_none()
+            if original is None:
+                raise LocalImageUnavailable
+            if original[0] is None:
+                return None
+            if scope[0] != settings.creative_local_image_business_id or original[0] != _available_image_profile(db):
+                raise LocalImageUnavailable
+            return original[0]
+        if scope[0] == settings.creative_local_image_business_id:
+            return _available_image_profile(db)
+    except LocalImageUnavailable:
+        raise HTTPException(503, "Local image profile is unavailable") from None
+    return None
 
 
 def row(db, table, business_id, campaign_id, key, *, lock=False):
@@ -218,6 +258,7 @@ def admit(db, tenant, campaign, options, key, *, retry_of=None):
     source = None
     if options.input_asset_id is not None:
         source = _image_source(db, scope, options.input_asset_id, video=video)
+    image_profile = _admission_profile(db, scope, options, retry_of)
     now = clock(db)
     if _check_counts(db, tenant.user_id, tenant.business_id, day=now.date(), video=video, units=duration or 1):
         raise HTTPException(429, "Daily creative quota reached")
@@ -240,6 +281,7 @@ def admit(db, tenant, campaign, options, key, *, retry_of=None):
     db.execute(reservations.insert().values(
         id=uuid4(), business_id=tenant.business_id, campaign_id=campaign.id,
         job_id=ident, actor_id=tenant.user_id, utc_day=now.date(), work_units=duration or 1,
+        local_image_profile_digest=image_profile,
     ))
     security_audit.append(db, "creative_job_admitted", actor=tenant.user_id, business=tenant.business_id)
     db.commit()
@@ -298,6 +340,7 @@ def _authorize_worker(db, claim):
 def _claim(bind):
     with Session(bind) as db, db.begin():
         guard(db)
+        profile = _available_image_profile(db)
         now = clock(db)
         # Treat any started execution as ambiguous until its process is known to have stopped.
         expired = db.execute(select(jobs.c.id, jobs.c.attempt).where(
@@ -308,16 +351,25 @@ def _claim(bind):
         eligible = [jobs.c.state == "queued"]
         if not settings.creative_video_enabled:
             eligible.append(jobs.c.duration_seconds.is_(None))
-        job = db.execute(select(jobs).where(*eligible).order_by(
+        accepted_profile = reservations.c.local_image_profile_digest.is_(None)
+        if profile and not db.scalar(select(reservations.c.id).where(ACTIVE_LOCAL_IMAGE_SLOT)):
+            accepted_profile = or_(accepted_profile, (
+                (reservations.c.local_image_profile_digest == profile)
+                & (jobs.c.business_id == settings.creative_local_image_business_id)
+                & jobs.c.duration_seconds.is_(None)
+            ))
+        job = db.execute(select(jobs, reservations.c.local_image_profile_digest).join(
+            reservations, (reservations.c.job_id == jobs.c.id) & (reservations.c.business_id == jobs.c.business_id)
+            & (reservations.c.campaign_id == jobs.c.campaign_id),
+        ).where(*eligible, accepted_profile).order_by(
             jobs.c.duration_seconds.is_not(None), jobs.c.created_at, jobs.c.id,
-        ).limit(1).with_for_update(skip_locked=True)).mappings().one_or_none()
+        ).limit(1).with_for_update(of=jobs, skip_locked=True)).mappings().one_or_none()
         if job is None:
             return None
         fence = uuid4()
-        db.execute(jobs.update().where(jobs.c.id == job["id"]).values(
-            state="running", fence=fence, lease_until=now + timedelta(seconds=LEASE_SECONDS),
-        ))
-        return {**job, "fence": fence}
+        lease_until = now + timedelta(seconds=LEASE_SECONDS)
+        db.execute(jobs.update().where(jobs.c.id == job["id"]).values(state="running", fence=fence, lease_until=lease_until))
+        return {**job, "fence": fence, "lease_until": lease_until}
 
 
 def _prepare(bind, claim):
@@ -331,11 +383,19 @@ def _prepare(bind, claim):
         video = claim["duration_seconds"] is not None
         gate(db, video=video)
         _authorize_worker(db, claim)
-        if _check_counts(db, claim["actor_id"], claim["business_id"], video=video):
+        local = claim["local_image_profile_digest"]
+        if local and (local != _available_image_profile(db) or claim["business_id"] != settings.creative_local_image_business_id):
+            raise LocalImageUnavailable
+        if (_check_counts(db, claim["actor_id"], claim["business_id"], video=video)
+                or (local and db.scalar(select(reservations.c.id).where(ACTIVE_LOCAL_IMAGE_SLOT)))):
             db.execute(jobs.update().where(jobs.c.id == claim["id"]).values(state="queued", fence=None, lease_until=None))
             return None
         _check_storage_capacity(db, claim["business_id"])
         source = _job_source(db, claim)
+        if local and (source is not None or video):
+            raise LocalImageUnavailable
+        if local:
+            _authorize_worker(db, claim)
         object_id = uuid4()
         now = clock(db)
         db.execute(objects.insert().values(
@@ -368,6 +428,8 @@ def _dispose(bind, claim, object_id, state, *, error=None):
                 now, error=error)
         if state == "ambiguous":
             return
+        if claim["local_image_profile_digest"] and (current is None or current["fence"] != claim["fence"]):
+            return
         if object_id:
             db.execute(objects.update().where(objects.c.id == object_id, objects.c.state == "staged").values(
                 state="delete_pending", delete_after=now,
@@ -376,6 +438,26 @@ def _dispose(bind, claim, object_id, state, *, error=None):
         db.execute(reservations.update().where(
             reservations.c.job_id == claim["id"], reservations.c.slot_at.is_not(None), reservations.c.released_at.is_(None),
         ).values(released_at=now))
+
+
+def _render_local_image(bind, claim, snapshot):
+    def active():
+        with Session(bind) as db, db.begin():
+            if bind.dialect.name == "postgresql":
+                db.execute(text("SET LOCAL statement_timeout = '500ms'"))
+            guard(db)
+            return db.scalar(select(jobs.c.id).where(
+                *scoped(jobs, claim["business_id"], claim["campaign_id"]), jobs.c.id == claim["id"],
+                jobs.c.state == "running", jobs.c.fence == claim["fence"], jobs.c.cancel_at.is_(None),
+                jobs.c.lease_until > clock(db),
+            )) is not None
+
+    digest = claim["local_image_profile_digest"]
+    seed = int.from_bytes(sha256(claim["id"].bytes + bytes.fromhex(digest)).digest()[:8]) & MAX_SEED
+    request = BackgroundRequest(VisualSubject.ABSTRACT, VisualPalette(snapshot["theme"]), seed)
+    deadline = monotonic() + (auth.as_utc(claim["lease_until"]) - auth.utc_now()).total_seconds() - 2
+    background = render_fake(request, active, deadline)
+    return compose_creative(snapshot, claim["locale"], claim["ratio"], None, background=background)
 
 
 def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _stage: None, *, video_provider: VideoProvider | None = None):
@@ -394,7 +476,8 @@ def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _st
         duration = claim["duration_seconds"]
         metadata = {"mime_type": "image/png"}
         if duration is None:
-            raw = render(snapshot, claim["locale"], claim["ratio"], media)
+            raw = (_render_local_image(bind, claim, snapshot) if claim["local_image_profile_digest"]
+                   else render(snapshot, claim["locale"], claim["ratio"], media))
             canonical, width, height = normalize(raw, "image/png")
         else:
             template = {**snapshot, "video_template": True}
@@ -410,6 +493,8 @@ def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _st
         checkpoint("promoted")
         with Session(bind) as db, db.begin():
             guard(db)
+            if claim["local_image_profile_digest"] and claim["local_image_profile_digest"] != _available_image_profile(db):
+                raise LocalImageUnavailable
             _authorize_worker(db, claim)
             if duration is not None:
                 _job_source(db, claim)
@@ -436,6 +521,14 @@ def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _st
         _dispose(bind, claim, object_id, "failed", error="arabic_copy_required")
     except VideoExecutionUncertain:
         _dispose(bind, claim, object_id, "ambiguous", error="sandbox_unconfirmed")
+    except LocalImageCanceled:
+        _dispose(bind, claim, object_id, "canceled", error="local_image_canceled")
+    except LocalImageFailed as error:
+        _dispose(bind, claim, object_id, "failed", error="local_image_timeout" if error.timed_out else "local_image_failed")
+    except LocalImageUnavailable:
+        _dispose(bind, claim, object_id, "failed", error="local_image_unavailable")
+    except LocalImageUncertain:
+        _dispose(bind, claim, object_id, "ambiguous", error="local_image_unconfirmed")
     except (HTTPException, InvalidImage, InvalidVideo, StorageError, OSError, subprocess.SubprocessError):
         _dispose(bind, claim, object_id, "failed", error="render_failed")
     return True

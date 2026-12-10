@@ -48,7 +48,7 @@ shows the deterministic renderer's output.
 
 ## Short video
 
-Use a dedicated demo database upgraded to `4d3b0b857a12` and a trusted local
+Use a dedicated demo database upgraded to `63f0a8de2b17` and a trusted local
 Linux Docker engine on AMD64. On Windows, use Docker Desktop in Linux
 container mode. The worker uses the local Desktop pipe on Windows and
 `/var/run/docker.sock` on Linux. Keep the API independent of Docker access.
@@ -107,6 +107,44 @@ For isolated tests, preload the same image and set
 `MARKETPILOT_TEST_VIDEO=1` on the PostgreSQL and HTTPS browser commands in
 the root README. Use `marketpilot_integration_test` on a disposable instance.
 CI exercises only local template media and fake text and mail.
+
+## Synthetic local image job routing
+
+Pillow is the default. Stage 2 provides a fingerprinted deterministic fake
+background process for one explicitly chosen synthetic business. The process
+receives only a palette byte and a server-derived seed. The worker renders
+copy and stores the finished PNG through the standard private draft workflow.
+Fixture-assisted images and all video use the existing renderer.
+
+Use the existing closed local demo on `https://127.0.0.1:8443` and PostgreSQL
+`marketpilot_creative_demo` on `127.0.0.1:5432`. Use only synthetic campaign
+data. Stop old workers before the isolated migration to `63f0a8de2b17`.
+Set these values on the current API and worker launchers:
+
+```powershell
+$env:APP_DEBUG = 'false'
+$env:CREATIVE_IMAGE_BACKEND = 'local_fake'
+$env:CREATIVE_LOCAL_IMAGE_BUSINESS_ID = '<synthetic business UUID>'
+$env:CREATIVE_LOCAL_IMAGE_PROFILE = & .\.venv\Scripts\python.exe -c 'from app.creative_local_image import profile_digest; print(profile_digest())'
+```
+
+Run the fingerprint command from `backend`. Profile verification pins the
+fake source, Pillow compositor, background contract, font, runtime versions,
+and parameters. The referenced Stable Diffusion revision is provenance for a
+future profile. Stage 2 loads only the built-in fake. Use the same profile and
+business in both processes. Unknown profiles fail closed. Job creation and
+retry keep their existing request bodies.
+
+To roll back, stop the old API and workers and set `CREATIVE_IMAGE_BACKEND`
+to `pillow` on both before restarting. This stops new profiled admissions.
+Existing profiled jobs keep their routing and remain queued until canceled or
+run by the matching profile. Previously admitted Pillow retries stay on
+Pillow. A canceled profiled job can be retried only with its original profile
+enabled. A lost worker or unconfirmed stop retains the global slot, including
+after deleting the campaign or restoring a backup. Preserve the reservation
+and its quota charge. Check `held_local_images` during recovery. Resolve process
+state on the original host before any operator reconciliation. The schema is
+forward-only and stays in place during a Pillow rollback.
 
 ## Advanced review
 

@@ -8,6 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import settings
 from app.core.database import engine
 from app.core.recovery_guard import PILOT_SCHEMA_REVISION, require_released_database
+from app.creative_local_image import verified_profile, verify_demo_database
 from app.creative_storage import LocalAssetStore, StorageError
 from app.services.creative import cleanup_one, process_one
 
@@ -22,6 +23,9 @@ def main():
             require_released_database(connection)
             if connection.scalars(text("SELECT version_num FROM alembic_version")).all() != [PILOT_SCHEMA_REVISION]:
                 raise RuntimeError
+            if settings.creative_image_backend == "local_fake":
+                verified_profile(settings)
+                verify_demo_database(connection)
         while True:
             worked = process_one(engine, store)
             cleaned = cleanup_one(engine, store)

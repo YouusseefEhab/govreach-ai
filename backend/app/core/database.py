@@ -6,12 +6,17 @@ from app.core.config import PILOT_DATABASE, PILOT_ROLES, PILOT_SCHEMA_REVISION, 
 from app.core.recovery_guard import require_released_database
 
 
+_connect_args = {}
+if settings.app_env == "pilot" or settings.creative_image_backend == "local_fake":
+    _connect_args = {"connect_timeout": 5, "options": "-csearch_path=public"}
+if settings.creative_image_backend == "local_fake":
+    _connect_args.update(hostaddr="127.0.0.1", gssencmode="disable")
+
 engine = create_engine(
     settings.database_url,
     pool_pre_ping=True,
     hide_parameters=True,
-    **({"connect_args": {"connect_timeout": 5, "options": "-csearch_path=public"}}
-       if settings.app_env == "pilot" else {}),
+    connect_args=_connect_args,
 )
 
 

@@ -146,7 +146,7 @@ The pilot API and mail worker reject startup while the database is on hold.
 
 Use forward schema migrations from a known supported revision under the
 same isolation and approval gates. This tool validates revision
-`4d3b0b857a12`. Verify a compatible archive and release before migrating
+`63f0a8de2b17`. Verify a compatible archive and release before migrating
 forward from earlier data. For rollback, prefer a tested restore to a separate
 cluster over a destructive downgrade. The outbox downgrade requires an empty
 queue and the quota downgrade protects nonempty ledgers.

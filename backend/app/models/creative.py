@@ -167,11 +167,17 @@ quota = sa.Table(
     sa.CheckConstraint("id = 1", name="ck_creative_quota_singleton"),
 )
 
+ACTIVE_LOCAL_IMAGE_SLOT = sa.text("local_image_profile_digest IS NOT NULL AND slot_at IS NOT NULL AND released_at IS NULL")
+
 reservations = table(
     "creative_reservations", *scope(campaign_fk=False),
     sa.Column("job_id", sa.Uuid(), nullable=False, unique=True), sa.Column("actor_id", sa.Uuid(), nullable=False),
     sa.Column("utc_day", sa.Date(), nullable=False),
     sa.Column("work_units", sa.Integer(), nullable=False, server_default="1"),
+    sa.Column("local_image_profile_digest", sa.String(64), sa.CheckConstraint(
+        "local_image_profile_digest IS NULL OR (length(local_image_profile_digest) = 64 AND work_units = 1)",
+        name="ck_creative_local_image_profile",
+    )),
     timestamp("slot_at", nullable=True), timestamp("released_at", nullable=True),
     sa.CheckConstraint(
         "(work_units = 1 OR work_units BETWEEN 6 AND 15) "
@@ -180,4 +186,6 @@ reservations = table(
     ),
     sa.Index("ix_creative_reservation_day", "utc_day", "business_id", "actor_id"),
     sa.Index("ix_creative_reservation_slot", "released_at", "slot_at"),
+    sa.Index("uq_creative_local_image_slot", "work_units", unique=True,
+             postgresql_where=ACTIVE_LOCAL_IMAGE_SLOT, sqlite_where=ACTIVE_LOCAL_IMAGE_SLOT),
 )

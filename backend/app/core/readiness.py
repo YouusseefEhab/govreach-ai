@@ -6,6 +6,7 @@ from app.core.config import settings
 from app.core.database import engine, verify_pilot_database
 from app.core.mail_crypto import load_mail_keys
 from app.core.recovery_guard import PILOT_SCHEMA_REVISION, require_released_database
+from app.creative_local_image import verified_profile, verify_demo_database
 
 
 def verify_readiness() -> None:
@@ -15,6 +16,9 @@ def verify_readiness() -> None:
             connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
             connection.execute(text("SET LOCAL statement_timeout = '1500ms'"))
         connection.execute(text("SELECT 1"))
+        if settings.creative_image_backend == "local_fake":
+            verified_profile(settings)
+            verify_demo_database(connection)
         if settings.app_env == "pilot":
             verify_pilot_database(connection, process="api", require_head=True)
             load_mail_keys(settings.auth_mail_keyring_file, pilot=True)

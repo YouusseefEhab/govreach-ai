@@ -18,15 +18,17 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import Base
+from app.creative_background import BackgroundFrame, RGB_BYTES
+from app.creative_local_image import LocalImageFailed, LocalImageUnavailable, LocalImageUncertain, profile_digest
 from app.creative_media import DemoImageProvider, InvalidImage, normalize, synthetic_upload, visual
 from app.creative_storage import LocalAssetStore, StorageError
 from app.creative_video import Video, VideoExecutionUncertain
 from app.main import app
 from app.models import AuthSession, Campaign, Membership, SecurityAuditEvent
-from app.models.creative import job_inputs, jobs, objects, plans, reservations, reviews, revision_links, variants
+from app.models.creative import assets, job_inputs, jobs, objects, plans, reservations, reviews, revision_links, variants
 from app.services import auth, creative
 from scripts.creative_manifest import build_manifest, orphaned_keys, verify_manifest
-from scripts.diagnostic_auth import DIAGNOSTIC_ORIGIN
+from scripts.diagnostic_auth import DIAGNOSTIC_ORIGIN, owner_client
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "app" / "creative_fixtures"
@@ -104,21 +106,30 @@ class FixtureVideo:
 @pytest.mark.parametrize("test_engine", ["2ce1d2470fb9"], indirect=True)
 def test_review_history_migrates_the_last_decision_without_changing_approved_media(request, client, test_engine, store):
     path, options = create_plan(client)
-    assert queue(client, path, options).status_code == 202
-    assert creative.process_one(test_engine, store)
+    # Populate the historical schema without running the current worker against it.
     with test_engine.begin() as connection:
-        ident = connection.scalar(select(variants.c.id))
-        actor = connection.scalar(select(jobs.c.actor_id))
-        connection.execute(variants.update().values(
-            review_status="approved", review_version=4, reviewed_by=actor, reviewed_at=auth.utc_now(),
-        ))
-        digest = connection.scalar(select(objects.c.digest))
+        plan = connection.execute(select(plans).where(plans.c.id == UUID(options["plan_id"]))).mappings().one()
+        scope = {"business_id": plan["business_id"], "campaign_id": plan["campaign_id"]}
+        actor, at = plan["author_id"], auth.utc_now()
+        job, blob, asset, ident = (uuid4() for _ in range(4))
+        digest, size = store.put(blob, DemoImageProvider().render(plan["snapshot"], "en", "1:1", None))
+        connection.execute(jobs.insert().values(**scope, id=job, plan_id=plan["id"], actor_id=actor, idempotency_key=uuid4(),
+                                               request_hash="0" * 64, locale="en", ratio="1:1", state="completed",
+                                               attempt=1, created_at=at, finished_at=at))
+        connection.execute(reservations.insert().values(**scope, id=uuid4(), job_id=job, actor_id=actor, utc_day=at.date(),
+                                                       work_units=1, slot_at=at, released_at=at))
+        connection.execute(objects.insert().values(**scope, id=blob, job_id=job, state="sealed", digest=digest, size=size, created_at=at))
+        connection.execute(assets.insert().values(**scope, id=asset, object_id=blob, kind="generated", mime_type="image/png",
+                                                 width=720, height=720, created_at=at))
+        connection.execute(variants.insert().values(**scope, id=ident, job_id=job, asset_id=asset, created_at=at,
+                                                   review_status="approved", review_version=4, reviewed_by=actor, reviewed_at=at))
     fixture = "postgres_migration_db" if request.config.getoption("--postgres-integration") else "migration_db"
     config, _ = request.getfixturevalue(fixture)
     command.upgrade(config, "head")
     with test_engine.connect() as connection:
         assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
         assert connection.scalar(select(objects.c.digest)) == digest
+        assert connection.execute(select(reservations.c.local_image_profile_digest)).one() == (None,)
     base = f"{path}-variants/{ident}"
     assert client.get(base).json()["review_status"] == "approved"
     [event] = client.get(base + "/history").json()
@@ -488,6 +499,164 @@ def test_confirmed_invalid_output_can_be_retried(client, test_engine, store):
     assert client.post(job_path + "/retry", headers=headers).json()["id"] == retried.json()["id"]
     assert creative.process_one(test_engine, store)
     assert len(client.get(path + "-variants").json()) == 1
+
+
+@pytest.fixture
+def local_profile(client, test_engine, monkeypatch):
+    digest = profile_digest()
+    monkeypatch.setattr(settings, "creative_image_backend", "local_fake")
+    monkeypatch.setattr(settings, "creative_local_image_business_id", UUID(client.headers["X-Business-ID"]))
+    monkeypatch.setattr(settings, "creative_local_image_profile", digest)
+
+    def configured(config):
+        if config.creative_local_image_profile != digest:
+            raise LocalImageUnavailable
+        return digest
+
+    def isolated(connection):
+        assert connection.engine is test_engine
+
+    monkeypatch.setattr(creative, "verified_profile", configured)
+    monkeypatch.setattr(creative, "verify_demo_database", isolated)
+    return digest
+
+
+def test_local_profile_bound_to_replay_retry_and_review(client, test_engine, store, local_profile, monkeypatch):
+    path, options = create_plan(client)
+    key = uuid4()
+    assert queue(client, path, {**options, "provider": "pillow", "seed": 42, "prompt": "test"}).status_code == 422
+    first = queue(client, path, options, key).json()
+    monkeypatch.setattr(settings, "creative_image_backend", "pillow")
+    assert queue(client, path, options, key).json()["id"] == first["id"]
+    assert not creative.process_one(test_engine, store)
+    job_path = f"{path}-jobs/{first['id']}"
+    assert client.post(job_path + "/cancel").json()["state"] == "canceled"
+    retry_key = {"Idempotency-Key": str(uuid4())}
+    assert client.post(job_path + "/retry", headers=retry_key).status_code == 503
+    monkeypatch.setattr(settings, "creative_image_backend", "local_fake")
+    monkeypatch.setattr(settings, "creative_local_image_profile", "0" * 64)
+    assert client.post(job_path + "/retry", headers=retry_key).status_code == 503
+    assert queue(client, path, options).status_code == 503
+    monkeypatch.setattr(settings, "creative_local_image_profile", local_profile)
+    retried = client.post(job_path + "/retry", headers=retry_key)
+    assert retried.status_code == 202, retried.text
+    assert client.post(job_path + "/retry", headers=retry_key).json()["id"] == retried.json()["id"]
+    assert creative.process_one(test_engine, store, render=lambda *_: pytest.fail("Pillow fallback"))
+    with test_engine.connect() as connection:
+        assert connection.scalars(select(reservations.c.local_image_profile_digest)).all() == [local_profile] * 2
+        assert connection.scalar(select(reservations.c.released_at).where(
+            reservations.c.job_id == UUID(retried.json()["id"]),
+        )) is not None
+    [draft] = client.get(path + "-variants").json()
+    assert draft["review_status"] == "draft"
+    media = f"/api/v1/businesses/{client.headers['X-Business-ID']}/creative-assets/{draft['asset_id']}/media"
+    assert client.get(media).headers["content-type"] == "image/png"
+    with owner_client(lambda: Session(test_engine)) as other:
+        assert other.get(media).status_code == 404
+    assert client.patch(path + f"-variants/{draft['id']}/review", json={
+        "decision": "approved", "expected_version": draft["review_version"],
+    }).status_code == 200
+
+
+def test_pillow_binding_survives_opt_in_and_fixture_jobs_remain_pillow(client, test_engine, store, local_profile, monkeypatch):
+    monkeypatch.setattr(settings, "creative_image_backend", "pillow")
+    path, options = create_plan(client)
+    old = queue(client, path, options).json()
+    job_path = f"{path}-jobs/{old['id']}"
+    assert client.post(job_path + "/cancel").status_code == 200
+    monkeypatch.setattr(settings, "creative_image_backend", "local_fake")
+    assert client.post(job_path + "/retry", headers={"Idempotency-Key": str(uuid4())}).status_code == 202
+    fixture = client.post(path + "-uploads", content=(FIXTURES / "demo.png").read_bytes(), headers={"Content-Type": "image/png"})
+    assert fixture.status_code == 201
+    assert queue(client, path, {**options, "input_asset_id": fixture.json()["id"]}).status_code == 202
+    with test_engine.connect() as connection:
+        assert connection.scalars(select(reservations.c.local_image_profile_digest)).all() == [None] * 3
+
+
+@pytest.mark.parametrize("change", ["expiry", "role", "cancel", "stale", "uncertain", "timeout", "crash"])
+def test_local_worker_fences_publication_and_retains_uncertain_slots(
+    client, test_engine, store, local_profile, monkeypatch, change,
+):
+    path, options = create_plan(client)
+    job = UUID(queue(client, path, options).json()["id"])
+    terminal = {
+        "expiry": "canceled", "role": "canceled", "cancel": "canceled", "stale": "ambiguous",
+        "uncertain": "ambiguous", "timeout": "failed", "crash": "ambiguous",
+    }
+
+    def render(request, active, deadline):
+        if change == "uncertain":
+            raise LocalImageUncertain
+        if change == "timeout":
+            raise LocalImageFailed(timed_out=True)
+        if change == "crash":
+            raise WorkerStopped
+        if change == "cancel":
+            assert client.post(f"{path}-jobs/{job}/cancel").status_code == 200
+        elif change == "expiry":
+            expired = auth.utc_now() + timedelta(seconds=settings.auth_idle_timeout_seconds + 1)
+            monkeypatch.setattr(auth, "utc_now", lambda: expired)
+        else:
+            with test_engine.begin() as connection:
+                if change == "role":
+                    connection.execute(Membership.__table__.update().values(role="viewer"))
+                else:
+                    connection.execute(jobs.update().where(jobs.c.id == job).values(lease_until=auth.utc_now() - timedelta(seconds=1)))
+            if change == "stale":
+                assert not creative.process_one(test_engine, store)
+        # Return a late result even on cancellation to exercise the final publication fence.
+        return BackgroundFrame(bytes(RGB_BYTES))
+
+    monkeypatch.setattr(creative, "render_fake", render)
+    if change == "crash":
+        with pytest.raises(WorkerStopped):
+            creative.process_one(test_engine, store)
+        with test_engine.begin() as connection:
+            connection.execute(jobs.update().where(jobs.c.id == job).values(lease_until=auth.utc_now() - timedelta(seconds=1)))
+        assert not creative.process_one(test_engine, store)
+    else:
+        assert creative.process_one(test_engine, store)
+    assert_empty(test_engine)
+    with test_engine.connect() as connection:
+        assert connection.scalar(select(jobs.c.state)) == terminal[change]
+        slot, released = connection.execute(select(reservations.c.slot_at, reservations.c.released_at)).one()
+        assert slot is not None and (released is None) == (change in {"stale", "uncertain", "crash"})
+    if change in {"stale", "uncertain", "crash"}:
+        assert client.post(f"{path}-jobs/{job}/retry", headers={"Idempotency-Key": str(uuid4())}).status_code == 409
+        assert queue(client, path, options).status_code == 202
+        assert not creative.process_one(test_engine, store)
+
+
+def test_local_slot_singleton_across_postgres_connections(client, test_engine, store, local_profile, monkeypatch):
+    if test_engine.dialect.name != "postgresql":
+        pytest.skip("Independent PostgreSQL locking required")
+    monkeypatch.setattr(settings, "creative_limits", settings.creative_limits.model_copy(update={"user_active": 2}))
+    path, options = create_plan(client)
+    first, second = [UUID(queue(client, path, options).json()["id"]) for _ in range(2)]
+    ready, release = Event(), Event()
+
+    def render(*_):
+        ready.set()
+        assert release.wait(10)
+        raise LocalImageUncertain
+
+    monkeypatch.setattr(creative, "render_fake", render)
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        running = threads.submit(creative.process_one, test_engine, store)
+        try:
+            assert ready.wait(8)
+            assert not threads.submit(creative.process_one, test_engine, store).result(timeout=6)
+            with pytest.raises(IntegrityError), test_engine.begin() as connection:
+                connection.execute(reservations.update().where(reservations.c.job_id == second).values(slot_at=auth.utc_now()))
+        finally:
+            release.set()
+        assert running.result(timeout=6)
+    assert client.delete(path.removesuffix("/creative")).status_code == 204
+    next_path, next_options = create_plan(client)
+    assert queue(client, next_path, next_options).status_code == 202
+    assert not creative.process_one(test_engine, store)
+    with test_engine.connect() as connection:
+        assert connection.scalar(select(reservations.c.job_id).where(creative.ACTIVE_LOCAL_IMAGE_SLOT)) == first
 
 
 def test_arabic_copy_comes_from_approved_history_or_editor_and_is_frozen(client, test_engine, store, provider):
