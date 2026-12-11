@@ -4,31 +4,139 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Timer
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from audit_inventory import add_debian_inventory, allowed_path
 from bundle import CUDA, HERE, verify_model, verify_wheels
-from protocol import Failure, HEADER, MAX_SEED, METRICS, Op, ProtocolError, RGB_BYTES, Request, receive, send
-from runtime import Rejected as FrameRejected, checked_pixels, fake_generate, serve
-from supervisor import Docker, Rejected, SandboxError, UncertainStop, benchmark, gpu_hold, open_runtime
+from protocol import Failure, HEADER, MAX_SEED, METRICS, Op, ProtocolError, RGB_BYTES, Request, receive, send, visual_prompt
+from runtime import CheckerGate, Rejected as FrameRejected, checked_pixels, fake_generate, serve
+from supervisor import Client, Docker, Rejected, RuntimeCanceled, SandboxError, UncertainStop, benchmark, gpu_hold, open_runtime
 
 
 NONCE = bytes(range(16))
 IMAGE = os.environ.get("MARKETPILOT_LINUX_FAKE_IMAGE")
 GPU_IMAGE = os.environ.get("MARKETPILOT_LINUX_GPU_IMAGE")
+PROOF_IMAGE = os.environ.get("MARKETPILOT_LINUX_GPU_PROOF_IMAGE")
 GPU_MODEL = os.environ.get("MARKETPILOT_LINUX_GPU_MODEL")
 GPU_APPROVAL = os.environ.get("MARKETPILOT_LINUX_GPU_APPROVAL")
 
 
 class ContractTests(unittest.TestCase):
+    def test_audit_materializes_only_expected_package_metadata(self):
+        self.assertTrue(allowed_path("var/lib/dpkg/status"))
+        self.assertTrue(allowed_path("opt/dependencies/torch-2.14.1+cu126.dist-info/METADATA"))
+        for path in ("../.env", "/etc/os-release", "opt/dependencies/../torch-2.14.1.dist-info/RECORD",
+                     "opt/dependencies/CON.dist-info/RECORD", "opt/dependencies/torch-2.14.1.dist-info/other"):
+            self.assertFalse(allowed_path(path), path)
+
+    def test_audit_includes_installed_debian_binary_and_source_packages(self):
+        records = []
+        for name, source, state in (("libc6", "glibc", "install ok installed"),
+                                    ("libssl3t64", "openssl", "install ok installed"),
+                                    ("perl-base", "perl", "install ok installed"),
+                                    ("removed", "removed", "deinstall ok config-files")):
+            records.append(f"Package: {name}\nSource: {source}\nStatus: {state}\nArchitecture: amd64\nVersion: 1.0")
+        document = {"packages": []}
+        count = add_debian_inventory(document, "\n\n".join(records), 'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n')
+        self.assertEqual(count, 3)
+        self.assertEqual({package["name"] for package in document["packages"]},
+                         {"libc6", "glibc", "libssl3t64", "openssl", "perl-base", "perl"})
+        self.assertTrue(all(item["relationshipType"] == "GENERATED_FROM" for item in document["relationships"]))
+
     def test_visual_request_has_exact_stage_3_framing(self):
         data = BytesIO()
         send(data, Op.INFER, NONCE, Request(1, 0, 42).pack())
         self.assertEqual(data.getvalue(), bytes.fromhex("4d5049420105000102030405060708090a0b0c0d0e0f0000000a0100000000000000002a"))
         self.assertEqual(receive(BytesIO(data.getvalue()), Op.INFER, nonce=NONCE)[2], Request(1, 0, 42).pack())
+
+    def test_stage2_visual_semantics_match_the_wire_protocol(self):
+        with patch.object(sys, "path", [str(HERE.parent / "backend"), *sys.path]):
+            from app.creative_background import BackgroundFrame, BackgroundRequest, VisualPalette, VisualSubject, build_visual_prompt
+
+        for subject, subject_code in ((VisualSubject.ABSTRACT, 0), (VisualSubject.COFFEE, 1)):
+            for palette, palette_code in ((VisualPalette.BLUE, 0), (VisualPalette.AMBER, 1)):
+                for seed in (0, MAX_SEED):
+                    backend = build_visual_prompt(BackgroundRequest(subject, palette, seed))
+                    request = Request(subject_code, palette_code, seed)
+                    self.assertEqual(visual_prompt(request), (backend.positive, backend.negative))
+                    self.assertEqual(len(BackgroundFrame(fake_generate(request, "fake")[0]).pixels), RGB_BYTES)
+
+    def test_terminal_rejection_with_trailing_bytes_is_a_protocol_failure(self):
+        response = BytesIO()
+        send(response, Op.ERROR, NONCE, bytes([Failure.REJECTED]))
+        response.write(b"unapproved trailing frame")
+        response.seek(0)
+        process = SimpleNamespace(stdin=BytesIO(), stdout=response, wait=lambda timeout: 1)
+        with patch("supervisor.secrets.token_bytes", return_value=NONCE):
+            with self.assertRaisesRegex(SandboxError, "final frame"):
+                Client(process).exchange(Op.INFER, Op.IMAGE, Request(0, 0, 42).pack())
+
+    def test_cancellation_during_final_read_never_releases_a_frame(self):
+        cancel = Event()
+
+        class CancelOnFrame(BytesIO):
+            def read(self, count=-1):
+                data = super().read(count)
+                if count == METRICS.size + RGB_BYTES:
+                    cancel.set()
+                return data
+
+        stdout = CancelOnFrame()
+        send(stdout, Op.IMAGE, NONCE, bytes(METRICS.size + RGB_BYTES))
+        stdout.seek(0)
+        client = Client(SimpleNamespace(stdin=BytesIO(), stdout=stdout))
+        with patch("supervisor.secrets.token_bytes", return_value=NONCE), self.assertRaises(RuntimeCanceled):
+            client.exchange(Op.INFER, Op.IMAGE, Request(0, 0, 42).pack(), cancel=cancel)
+        self.assertFalse(client.available)
+
+    def test_checker_gate_requires_a_real_successful_call_for_each_frame(self):
+        class Checker:
+            result = [False]
+
+            def forward(self):
+                return None, self.result
+
+        checker = Checker()
+        pipeline = SimpleNamespace(safety_checker=checker, feature_extractor=object())
+        gate = CheckerGate(pipeline, Checker, MemoryError)
+        pixels = bytes(RGB_BYTES)
+        image = SimpleNamespace(mode="RGB", size=(512, 512), tobytes=lambda: pixels)
+        frame = SimpleNamespace(nsfw_content_detected=[False], images=[image])
+        for decision, reason in (([True], Failure.REJECTED), (None, Failure.CHECKER)):
+            checker.result = decision
+            gate.begin()
+            with self.assertRaises(FrameRejected) as blocked:
+                checker.forward()
+            self.assertEqual(blocked.exception.reason, reason)
+            with self.assertRaises(FrameRejected):
+                gate.pixels(frame)
+            checker.result = [False]
+            with self.assertRaises(FrameRejected):
+                checker.forward()  # A caught rejection cannot be replaced by a second decision.
+            with self.assertRaises(FrameRejected):
+                gate.pixels(frame)
+        checker.result = [False]
+        gate.begin()
+        checker.forward()
+        self.assertEqual(gate.pixels(frame), pixels)
+        with self.assertRaises(FrameRejected):
+            checker.forward()
+        with self.assertRaises(FrameRejected):
+            gate.pixels(frame)
+        gate.begin()
+        with self.assertRaises(FrameRejected):
+            gate.pixels(frame)
+        pipeline.safety_checker = None
+        with self.assertRaises(FrameRejected):
+            gate.begin()
+        with self.assertRaises(FrameRejected):
+            CheckerGate(pipeline, Checker, MemoryError)
 
     def test_invalid_headers_and_inputs_never_allocate_unbounded_reads(self):
         for op, nonce, size in ((Op.IMAGE, NONCE, 2**32 - 1), (Op.IMAGE, bytes(16), RGB_BYTES + METRICS.size),
@@ -137,6 +245,20 @@ class DockerRuntimeTests(unittest.TestCase):
     def setUp(self):
         config = self.enterContext(TemporaryDirectory(prefix="marketpilot-stage3b-test-docker-"))
         self.docker = Docker(config)
+        self.created = []
+        create = self.docker.create
+
+        def record(*arguments):
+            container = create(*arguments)
+            self.created.append(container)
+            return container
+
+        self.enterContext(patch.object(self.docker, "create", side_effect=record))
+        self.addCleanup(self.assert_containers_gone)
+
+    def assert_containers_gone(self):
+        for container in self.created:
+            self.assertFalse(self.docker._run("container", "ls", "--all", "--filter", f"id={container}", "--quiet").strip())
 
     def test_20_frames_and_repeat_digest_after_verified_isolation(self):
         first = benchmark(self.docker, IMAGE, "fake")
@@ -144,6 +266,7 @@ class DockerRuntimeTests(unittest.TestCase):
         self.assertEqual(first["frames"], 20)
         self.assertEqual(first["output_digest"], second["output_digest"])
         self.assertGreaterEqual(first["seccomp_filters"], 2)
+        self.assertGreaterEqual(first["landlock_abi"], 3)
         self.assertEqual(first["apparmor_enforced"], self.docker.apparmor)
 
     def test_unexpected_mount_is_refused_before_start_and_removed(self):
@@ -170,7 +293,7 @@ class DockerRuntimeTests(unittest.TestCase):
                 cancel = Event()
                 timer = Timer(0.2, cancel.set)
                 try:
-                    error = SandboxError if cancellation else TimeoutError
+                    error = RuntimeCanceled if cancellation else TimeoutError
                     with self.assertRaises(error), open_runtime(self.docker, IMAGE, "fake-stall", stopped=stopped) as session:
                         if cancellation:
                             timer.start()
@@ -194,7 +317,7 @@ class DockerRuntimeTests(unittest.TestCase):
                 with self.assertRaises(Rejected) as rejected, open_runtime(self.docker, IMAGE, mode, stopped=stopped) as session:
                     session[0].exchange(Op.INFER, Op.IMAGE, Request(0, 0, 42).pack())
                 self.assertEqual(rejected.exception.reason, failure)
-                self.assertEqual(len(stopped), 1)
+                self.assertEqual(stopped, [(1, False)])
 
     @unittest.skipUnless(os.environ.get("MARKETPILOT_LINUX_TEST_DEVICE") == "1", "requires an explicit GPU device check")
     def test_gpu_device_probes_exclude_each_other_across_docker_clients(self):
@@ -217,6 +340,25 @@ class DockerRuntimeTests(unittest.TestCase):
             self.assertEqual(stopped, [(0, False)])
             self.assertFalse((first_home / ".marketpilot-stage3b" / "gpu.hold").exists())
 
+    @unittest.skipUnless(os.environ.get("MARKETPILOT_LINUX_TEST_DEVICE") == "1", "requires an explicit GPU device check")
+    def test_failed_reap_keeps_hold_until_independent_reconciliation(self):
+        with TemporaryDirectory() as folder, patch("supervisor.Path.home", return_value=Path(folder).resolve()):
+            marker = Path(folder) / ".marketpilot-stage3b" / "gpu.hold"
+            try:
+                with patch.object(self.docker, "reap", side_effect=UncertainStop("synthetic daemon disconnect")):
+                    with self.assertRaises(UncertainStop), open_runtime(self.docker, IMAGE, "device-probe"):
+                        pass
+                self.assertTrue(marker.is_file())
+                with self.assertRaises(FileExistsError), open_runtime(self.docker, IMAGE, "device-probe"):
+                    self.fail("unconfirmed stop released GPU capacity")
+            finally:
+                if marker.is_file() and self.created:
+                    identity = json.loads(marker.read_text())["nonce"]
+                    spec = self.docker.inspect(self.created[-1])
+                    self.assertEqual(spec["State"]["Pid"], 0)
+                    self.assertEqual(self.docker.reap(self.created[-1], identity), (0, False))
+                    marker.unlink()
+
 
 @unittest.skipUnless(GPU_IMAGE and GPU_MODEL and GPU_APPROVAL, "requires the reviewed GPU image, model copy and lock approval")
 class RealGpuRuntimeTests(unittest.TestCase):
@@ -233,8 +375,16 @@ class RealGpuRuntimeTests(unittest.TestCase):
         with open_runtime(docker, GPU_IMAGE, "gpu-probe", lock=GPU_APPROVAL):
             pass
         try:
-            with (self.assertRaisesRegex(SandboxError, "canceled"),
+            with (self.assertRaises(RuntimeCanceled),
                   open_runtime(docker, GPU_IMAGE, "gpu", model=model, lock=GPU_APPROVAL, stopped=stopped) as session):
+                # Separate client and hold directory, with the first live model holding the only daemon slot.
+                with TemporaryDirectory(prefix="marketpilot-stage3c-contender-") as contender:
+                    contender_home = Path(contender).resolve()
+                    other = Docker(contender_home)
+                    self.assertEqual(other.daemon_id, docker.daemon_id)
+                    with (patch("supervisor.Path.home", return_value=contender_home), self.assertRaises(UncertainStop),
+                          open_runtime(other, GPU_IMAGE, "gpu-probe", lock=GPU_APPROVAL)):
+                        self.fail("a second client entered the active GPU model's reservation")
                 timer.start()
                 session[0].exchange(Op.INFER, Op.IMAGE, request, cancel=cancel)
         finally:
@@ -245,6 +395,60 @@ class RealGpuRuntimeTests(unittest.TestCase):
             self.assertEqual(len(response[METRICS.size:]), RGB_BYTES)
             self.assertGreater(METRICS.unpack_from(response)[1], 0)
         self.assertEqual(stopped, [(137, False), (0, False)])
+
+    @unittest.skipUnless(PROOF_IMAGE, "requires the separately built GPU proof image")
+    def test_checker_positive_missing_and_exception_return_only_terminal_error(self):
+        model, docker = self.proof_inputs()
+        request = Request(0, 0, 42).pack()
+        for mode, reason in (("gpu-checker-positive", Failure.REJECTED), ("gpu-checker-missing", Failure.CHECKER),
+                             ("gpu-checker-error", Failure.CHECKER)):
+            with self.subTest(mode=mode):
+                stopped = []
+                with (self.assertRaises(Rejected) as rejected,
+                      open_runtime(docker, PROOF_IMAGE, mode, model=model, lock=GPU_APPROVAL, stopped=stopped) as session):
+                    session[0].exchange(Op.INFER, Op.IMAGE, request)
+                self.assertEqual(rejected.exception.reason, reason)
+                self.assertEqual(stopped, [(1, False)])
+        with self.assertRaisesRegex(SandboxError, "reviewed runtime profile"):
+            with open_runtime(docker, PROOF_IMAGE, "gpu", model=model, lock=GPU_APPROVAL):
+                self.fail("proof image admitted to the regular GPU role")
+        with self.assertRaisesRegex(SandboxError, "reviewed runtime profile"):
+            with open_runtime(docker, GPU_IMAGE, "gpu-allocator-oom", lock=GPU_APPROVAL):
+                self.fail("regular GPU image admitted to the fault injection role")
+
+    @unittest.skipUnless(PROOF_IMAGE, "requires the separately built GPU proof image")
+    def test_real_allocator_oom_terminates_and_fresh_container_recovers(self):
+        model, docker = self.proof_inputs()
+        stopped = []
+        request = Request(0, 0, 42).pack()
+        before = self.device_memory_mib()
+        with (self.assertRaises(Rejected) as rejected,
+              open_runtime(docker, PROOF_IMAGE, "gpu-allocator-oom", lock=GPU_APPROVAL, stopped=stopped) as session):
+            self.assertEqual(session[3][1:3], (0, 0))
+            during = self.device_memory_mib()
+            session[0].exchange(Op.INFER, Op.IMAGE, request)
+        self.assertEqual(rejected.exception.reason, Failure.OOM)
+        self.assertEqual(stopped, [(1, False)])
+        after = self.device_memory_mib()
+        self.assertLessEqual(after, before + 128)  # Allow independent desktop VRAM fluctuations.
+        with open_runtime(docker, GPU_IMAGE, "gpu", model=model, lock=GPU_APPROVAL, stopped=stopped) as session:
+            self.assertEqual(len(session[0].exchange(Op.INFER, Op.IMAGE, request)[METRICS.size:]), RGB_BYTES)
+        self.assertEqual(stopped, [(1, False), (0, False)])
+        print(f"CUDA allocator proof, device used MiB before={before}, ready={during}, after={after}", flush=True)
+
+    def device_memory_mib(self):
+        executable = (Path(os.environ["SystemRoot"]) / "System32" / "nvidia-smi.exe" if os.name == "nt"
+                      else Path("/usr/bin/nvidia-smi"))
+        result = subprocess.run([str(executable), "--id=0", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=True)
+        return int(result.stdout.strip())
+
+    def proof_inputs(self):
+        self.assertEqual(sha256((HERE / "linux-amd64-cu126.lock.json").read_bytes()).hexdigest(), GPU_APPROVAL)
+        model = Path(GPU_MODEL).absolute()
+        verify_model(model)
+        config = self.enterContext(TemporaryDirectory(prefix="marketpilot-stage3c-test-docker-"))
+        return model, Docker(config)
 
 
 if __name__ == "__main__":

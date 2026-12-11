@@ -4,5 +4,6 @@
 !boundary.py
 !bundle.py
 !runtime.py
+!hardware_proofs.py
 !model_manifest.json
 !linux-amd64-cu126.lock.json

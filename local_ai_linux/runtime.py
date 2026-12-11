@@ -14,7 +14,10 @@ from protocol import Failure, METRICS, Op, REQUEST, RGB_BYTES, RGB_SIZE, SECURIT
 
 
 FAKE_MODES = frozenset({"fake", "fake-stall", "fake-crash", "fake-oom", "fake-cgroup-oom", "fake-checker", "fake-reject"})
-GPU_MODES = frozenset({"gpu", "gpu-probe", "device-probe"})
+CHECKER_PROOFS = frozenset({"gpu-checker-positive", "gpu-checker-error", "gpu-checker-missing"})
+PROOF_MODES = CHECKER_PROOFS | {"gpu-allocator-oom"}
+MODEL_MODES = CHECKER_PROOFS | {"gpu"}
+GPU_MODES = PROOF_MODES | {"gpu", "gpu-probe", "device-probe"}
 MODES = FAKE_MODES | GPU_MODES
 
 
@@ -23,11 +26,14 @@ class Rejected(RuntimeError):
         self.reason = reason
 
 
-def checked_pixels(result):
-    flags = result.nsfw_content_detected
+def checker_decision(flags):
     if type(flags) is not list or len(flags) != 1 or type(flags[0]) is not bool:
         raise Rejected(Failure.CHECKER)
-    if flags[0]:
+    return flags[0]
+
+
+def checked_pixels(result):
+    if checker_decision(result.nsfw_content_detected):
         raise Rejected(Failure.REJECTED)
     if type(result.images) is not list or len(result.images) != 1:
         raise Rejected(Failure.INFERENCE)
@@ -40,58 +46,94 @@ def checked_pixels(result):
     return pixels
 
 
+def load_cuda(allocator_limit):
+    if not Path("/opt/dependencies").is_dir():
+        raise Rejected(Failure.LOAD)
+    os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    sys.path.insert(0, "/opt/dependencies")  # .pth from installed wheels is never executed.
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1 or torch.version.cuda != "12.6":
+        raise Rejected(Failure.LOAD)
+    free, total = torch.cuda.mem_get_info(0)
+    if free < allocator_limit or not 0 < allocator_limit < total:
+        raise Rejected(Failure.LOAD)
+    torch.cuda.set_per_process_memory_fraction(allocator_limit / total, 0)
+    return torch
+
+
+def cuda_memory(torch):
+    free, total = torch.cuda.mem_get_info(0)
+    return torch.cuda.max_memory_allocated(0), torch.cuda.max_memory_reserved(0), total - free
+
+
+class CheckerGate:
+    def __init__(self, pipeline, checker_type, oom_type):
+        checker = pipeline.safety_checker
+        if type(checker) is not checker_type or pipeline.feature_extractor is None:
+            raise Rejected(Failure.CHECKER)
+        self.pipeline, self.checker = pipeline, checker
+        self.calls = 0
+        self.completed = False
+        forward = checker.forward
+
+        def guarded_forward(*args, **kwargs):
+            self.calls += 1
+            if self.calls != 1:
+                self.completed = False
+                raise Rejected(Failure.CHECKER)
+            try:
+                result = forward(*args, **kwargs)
+            except oom_type:
+                raise
+            except Exception:
+                raise Rejected(Failure.CHECKER) from None
+            if type(result) is not tuple or len(result) != 2:
+                raise Rejected(Failure.CHECKER)
+            if checker_decision(result[1]):
+                raise Rejected(Failure.REJECTED)
+            self.completed = True
+            return result
+
+        checker.forward = guarded_forward
+
+    def begin(self):
+        if self.pipeline.safety_checker is not self.checker or self.pipeline.feature_extractor is None:
+            raise Rejected(Failure.CHECKER)
+        self.calls = 0
+        self.completed = False
+
+    def pixels(self, result):
+        if not self.completed:
+            raise Rejected(Failure.CHECKER)
+        self.completed = False
+        return checked_pixels(result)
+
+
 class Diffusion:
     def __init__(self):
         model = Path("/model")
         verify_model(model)
-        if not Path("/opt/dependencies").is_dir():
-            raise Rejected(Failure.LOAD)
-        os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
-        sys.path.insert(0, "/opt/dependencies")  # .pth from installed wheels is never executed.
-        import torch
+        torch = self.torch = load_cuda(4 * 1024**3)
         from diffusers import StableDiffusionPipeline
         from diffusers.pipelines.stable_diffusion.safety_checker import StableDiffusionSafetyChecker
 
-        self.torch = torch
-        if not torch.cuda.is_available() or torch.cuda.device_count() != 1 or torch.version.cuda != "12.6":
-            raise Rejected(Failure.LOAD)
-        free, total = torch.cuda.mem_get_info(0)
-        if free < 4 * 1024**3:
-            raise Rejected(Failure.LOAD)
-        torch.cuda.set_per_process_memory_fraction(min(1, 4 * 1024**3 / total), 0)
         self.pipeline = StableDiffusionPipeline.from_pretrained(
             str(model), torch_dtype=torch.float16, local_files_only=True, use_safetensors=True,
             trust_remote_code=False, requires_safety_checker=True,
         )
-        checker = self.pipeline.safety_checker
-        if type(checker) is not StableDiffusionSafetyChecker or self.pipeline.feature_extractor is None:
-            raise Rejected(Failure.CHECKER)
-        self.checker_calls = 0
-        forward = checker.forward
-
-        def checked_forward(*args, **kwargs):
-            try:
-                result = forward(*args, **kwargs)
-            except torch.OutOfMemoryError:
-                raise
-            except Exception:
-                raise Rejected(Failure.CHECKER) from None
-            self.checker_calls += 1
-            return result
-
-        checker.forward = checked_forward
+        self.gate = CheckerGate(self.pipeline, StableDiffusionSafetyChecker, torch.OutOfMemoryError)
         self.pipeline.enable_model_cpu_offload()
         self.pipeline.vae.enable_slicing()
 
     def memory(self):
-        free, total = self.torch.cuda.mem_get_info(0)
-        return self.torch.cuda.max_memory_allocated(0), self.torch.cuda.max_memory_reserved(0), total - free
+        return cuda_memory(self.torch)
 
     def generate(self, request):
         torch = self.torch
         torch.cuda.reset_peak_memory_stats(0)
         peak = self.memory()[2]
-        self.checker_calls = 0
+        self.gate.begin()
 
         def sample(_pipeline, _step, _timestep, values):
             nonlocal peak
@@ -105,9 +147,7 @@ class Diffusion:
                                    generator=torch.Generator(device="cpu").manual_seed(request.seed),
                                    callback_on_step_end=sample)
         torch.cuda.synchronize()
-        if self.checker_calls != 1:
-            raise Rejected(Failure.CHECKER)
-        pixels = checked_pixels(result)
+        pixels = self.gate.pixels(result)
         allocated, reserved, used = self.memory()
         return pixels, (allocated, reserved, max(peak, used))
 
@@ -130,6 +170,15 @@ def fake_generate(request, mode):
     return bytes((value, 140, 200)) * (512 * 512), (0, 0, 0)
 
 
+def load_provider(mode):
+    if mode in PROOF_MODES:
+        # The proof module is packaged exclusively in the separately labelled proof image.
+        from hardware_proofs import load_proof
+
+        return load_proof(mode, Diffusion, load_cuda, cuda_memory)
+    return Diffusion() if mode == "gpu" else None
+
+
 def serve(source, destination, mode):
     if mode not in MODES:
         return 1
@@ -137,7 +186,7 @@ def serve(source, destination, mode):
     send(destination, Op.BOOTED, nonce)
     _, nonce, _ = receive(source, Op.PROBE)
     try:
-        evidence = prove_boundary(gpu=mode in GPU_MODES, model=mode == "gpu")
+        evidence = prove_boundary(gpu=mode in GPU_MODES, model=mode in MODEL_MODES)
     except (OSError, RuntimeError, ValueError, KeyError):
         send(destination, Op.ERROR, nonce, bytes([Failure.PROBE]))
         return 1
@@ -149,7 +198,7 @@ def serve(source, destination, mode):
     _, nonce, _ = receive(source, Op.LOAD)
     start = perf_counter()
     try:
-        provider = Diffusion() if mode == "gpu" else None
+        provider = load_provider(mode)
         resources = provider.memory() if provider else (0, 0, 0)
     except Rejected as error:
         send(destination, Op.ERROR, nonce, bytes([error.reason]))

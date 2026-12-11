@@ -25,6 +25,11 @@ DRIVER_FILES = frozenset({
     "libnvdxgdmal.so.1", "nvcubins.bin", "nvidia-smi",
 })
 
+LANDLOCK_CANARY = "/opt/stage3c-canary"
+LANDLOCK_READ = (1 << 2) | (1 << 3)  # READ_FILE, READ_DIR
+LANDLOCK_WRITE = (1 << 1) | (1 << 14)  # WRITE_FILE, TRUNCATE
+LANDLOCK_SCRATCH = LANDLOCK_READ | LANDLOCK_WRITE | sum(1 << bit for bit in (4, 5, 7, 8, 13))
+
 
 def _status():
     return dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
@@ -116,6 +121,61 @@ def _verify_mounts(mounts, *, gpu, model):
             raise RuntimeError("The runtime has an unexpected effective mount")
 
 
+class _PathRule(ct.Structure):
+    _pack_ = 1
+    _fields_ = [("access", ct.c_uint64), ("parent", ct.c_int32)]
+
+
+def _confine_filesystem(*, gpu, model):
+    # Linux x86_64 native syscall numbers. The seccomp gate verifies the ABI first.
+    call = ct.CDLL(None, use_errno=True).syscall
+    call.restype = ct.c_long
+    abi = call(444, None, 0, 1)  # LANDLOCK_CREATE_RULESET_VERSION
+    if not 3 <= abi <= 255:
+        raise RuntimeError("Landlock ABI 3 or later is required")
+    rights = ct.c_uint64((1 << 15) - 1)  # Includes REFER and TRUNCATE. No EXECUTE rule is granted.
+    ruleset = call(444, ct.byref(rights), ct.sizeof(rights), 0)
+    if ruleset < 0:
+        raise OSError(ct.get_errno(), "Could not create a Landlock ruleset")
+    readable = ["/usr", "/etc", "/proc", "/sys", "/opt/marketpilot"]
+    if gpu and Path("/opt/dependencies").is_dir():
+        readable.append("/opt/dependencies")
+    if model:
+        readable.append("/model")
+    rules = [(path, LANDLOCK_READ) for path in readable]
+    rules.extend((path, LANDLOCK_SCRATCH) for path in ("/scratch", "/dev/shm"))
+    rules.append(("/dev", 1 << 3))  # List container devices without opening arbitrary device nodes.
+    rules.extend((path, 1 << 2) for path in ("/dev/random", "/dev/urandom", "/dev/zero"))
+    rules.append(("/dev/null", (1 << 2) | (1 << 1)))
+    if gpu:
+        # The WSL NVIDIA driver names newly created threads through task/<tid>/comm.
+        # Resolve /proc/self to our own PID when installing the rule. Future threads
+        # inherit this subtree, while the rest of /proc remains read-only to us.
+        rules.append(("/proc/self/task", LANDLOCK_WRITE))
+        for node in ("dxg", "nvidia0", "nvidiactl", "nvidia-uvm", "nvidia-uvm-tools"):
+            path = Path("/dev") / node
+            if path.exists() and stat.S_ISCHR(path.stat().st_mode):
+                rules.append((path, (1 << 2) | (1 << 1)))
+    try:
+        for path, rights in rules:
+            handle = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            try:
+                rule = _PathRule(rights, handle)
+                if call(445, ruleset, 1, ct.byref(rule), 0):
+                    raise OSError(ct.get_errno(), "Could not install a Landlock path rule")
+            finally:
+                os.close(handle)
+        if call(446, ruleset, 0):
+            raise OSError(ct.get_errno(), "Could not enforce the Landlock ruleset")
+    finally:
+        os.close(ruleset)
+    return abi
+
+
+def _open_for_write(path):
+    os.close(os.open(path, os.O_WRONLY | os.O_CLOEXEC))
+
+
 def prove_boundary(*, gpu, model):
     fields = _status()
     if (os.getpid() != 1 or os.getuid() != 65532 or os.geteuid() != 65532 or os.getgid() != 65532
@@ -164,4 +224,17 @@ def prove_boundary(*, gpu, model):
         profile = ""
     if profile and profile != "unconfined" and not profile.endswith(" (enforce)"):
         raise RuntimeError("AppArmor is configured without enforcement")
-    return after, int(profile.endswith(" (enforce)"))
+    _read(LANDLOCK_CANARY)
+    abi = _confine_filesystem(gpu=gpu, model=model)
+    _expect_denied(lambda: _read(LANDLOCK_CANARY), errno.EACCES)
+    for path in ("/proc/self/comm", "/proc/1/oom_score_adj"):
+        _expect_denied(lambda: _open_for_write(path), errno.EACCES)
+    own_thread = f"/proc/self/task/{os.getpid()}/comm"
+    if gpu:
+        _open_for_write(own_thread)
+    else:
+        _expect_denied(lambda: _open_for_write(own_thread), errno.EACCES)
+    _read("/opt/marketpilot/runtime.py")
+    _write(scratch)
+    scratch.unlink()
+    return after, int(profile.endswith(" (enforce)")), abi

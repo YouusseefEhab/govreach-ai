@@ -19,7 +19,7 @@ from uuid import uuid4
 from boundary import FAKE_LIMITS, GPU_LIMITS, SHM_LIMIT
 from bundle import DIGEST, _regular, verify_model
 from protocol import Failure, METRICS, Op, ProtocolError, SECURITY, Request, receive, send
-from runtime import GPU_MODES, MODES
+from runtime import GPU_MODES, MODEL_MODES, MODES, PROOF_MODES
 
 
 PREFIX = "marketpilot-stage3b-"
@@ -33,6 +33,10 @@ class SandboxError(RuntimeError):
 
 
 class UncertainStop(SandboxError):
+    pass
+
+
+class RuntimeCanceled(SandboxError):
     pass
 
 
@@ -126,15 +130,15 @@ class Docker:
     def _json(self, *arguments):
         return json.loads(self._run(*arguments))
 
-    def verify_image(self, image, gpu, lock):
+    def verify_image(self, image, profile, lock):
         if not image.startswith("sha256:") or not DIGEST.fullmatch(image[7:]):
             raise SandboxError("Supply the locally built immutable image ID")
         [spec] = self._json("image", "inspect", image)
-        profile = "gpu" if gpu else "fake"
         labels = spec["Config"]["Labels"] or {}
         if (spec["Id"] != image or spec["Os"] != "linux" or spec["Architecture"] != "amd64"
                 or labels.get(LABEL + "profile") != profile
-                or (gpu and (not lock or not DIGEST.fullmatch(lock) or labels.get(LABEL + "lock") != lock))):
+                or labels.get(LABEL + "boundary") != "stage3c-landlock"
+                or (profile != "fake" and (not lock or not DIGEST.fullmatch(lock) or labels.get(LABEL + "lock") != lock))):
             raise SandboxError("The image does not match the reviewed runtime profile")
 
     def inspect(self, container):
@@ -219,7 +223,7 @@ class Client:
                 result.put(error)
 
         if cancel and cancel.is_set():
-            raise SandboxError("Runtime canceled")
+            raise RuntimeCanceled("Runtime canceled")
         Thread(target=communicate, daemon=True).start()
         deadline = monotonic() + seconds
         while True:
@@ -227,24 +231,33 @@ class Client:
             if remaining <= 0:
                 raise TimeoutError(f"Runtime deadline expired in {operation.name}")
             if cancel and cancel.is_set():
-                raise SandboxError("Runtime canceled")
+                raise RuntimeCanceled("Runtime canceled")
             try:
                 answer = result.get(timeout=min(remaining, 0.05))
                 break
             except Empty:
                 continue
+        if cancel and cancel.is_set():
+            raise RuntimeCanceled("Runtime canceled")
         if isinstance(answer, Exception):
             raise SandboxError(f"Missing or invalid runtime response in {operation.name}") from None
         actual, _, packet = answer
         if actual is Op.ERROR:
+            self._confirm_terminal_reply(1)
             raise Rejected(packet[0])
         return packet
 
     def finish(self):
         self.exchange(Op.STOP, Op.STOP)
+        self._confirm_terminal_reply(0)
+
+    def _confirm_terminal_reply(self, expected_exit):
         self.process.stdin.close()
-        if self.process.wait(timeout=5) != 0 or self.process.stdout.read(1):
-            raise SandboxError("Runtime did not exit cleanly after its final frame")
+        try:
+            if self.process.wait(timeout=5) != expected_exit or self.process.stdout.read(1):
+                raise SandboxError("Runtime did not exit cleanly after its final frame")
+        except subprocess.TimeoutExpired:
+            raise SandboxError("Runtime did not stop after its terminal reply") from None
 
 
 def _sync_directory(path):
@@ -278,10 +291,11 @@ def gpu_hold(nonce, daemon_id, name, confirmed):
 
 @contextmanager
 def open_runtime(docker, image, mode, *, model=None, lock=None, stopped=None, confirmed=None):
-    if mode not in MODES or (mode == "gpu") != (model is not None):
+    if mode not in MODES or (mode in MODEL_MODES) != (model is not None):
         raise SandboxError("Invalid fixed runtime profile")
     gpu = mode in GPU_MODES
-    docker.verify_image(image, mode in {"gpu", "gpu-probe"}, lock)
+    profile = "gpu-proof" if mode in PROOF_MODES else "gpu" if mode in {"gpu", "gpu-probe"} else "fake"
+    docker.verify_image(image, profile, lock)
     nonce = uuid4().hex
     name = PREFIX + ("gpu" if gpu else f"fake-{nonce}")
     if confirmed is None:
@@ -300,7 +314,7 @@ def open_runtime(docker, image, mode, *, model=None, lock=None, stopped=None, co
             client = Client(process)
             client.exchange(Op.HELLO, Op.BOOTED)
             evidence = SECURITY.unpack(client.exchange(Op.PROBE, Op.PROVED))
-            if evidence[0] < 2 or evidence[1] != int(docker.apparmor):
+            if evidence[0] < 2 or evidence[1] != int(docker.apparmor) or evidence[2] < 3:
                 raise SandboxError("Docker and runtime security evidence disagree")
             cold = round((monotonic() - start) * 1000)
             load = () if mode in {"gpu-probe", "device-probe"} else METRICS.unpack(
@@ -345,6 +359,7 @@ def benchmark(docker, image, mode, model=None, lock=None, confirmed=None):
             digests.append(sha256(packet[METRICS.size:]).hexdigest())
     times = [stat[0] for stat in metrics]
     return {"frames": len(digests), "seccomp_filters": evidence[0], "apparmor_enforced": bool(evidence[1]),
+            "landlock_abi": evidence[2],
             "cold_ms": cold, "model_load_ms": load[0], "p50_ms": median(times),
             "p95_ms": round(quantiles(times, n=20, method="inclusive")[18]),
             "peak_allocated_vram": max(sample[1] for sample in [load, *metrics]),
@@ -386,7 +401,8 @@ def main():
                         shutil.rmtree(stage)
             elif args.mode == "device-probe":
                 with open_runtime(docker, args.image, "device-probe") as (_, evidence, cold, _):
-                    report = {"seccomp_filters": evidence[0], "apparmor_enforced": bool(evidence[1]), "cold_ms": cold}
+                    report = {"seccomp_filters": evidence[0], "apparmor_enforced": bool(evidence[1]),
+                              "landlock_abi": evidence[2], "cold_ms": cold}
             else:
                 report = benchmark(docker, args.image, args.mode)
             print(json.dumps(report, sort_keys=True))

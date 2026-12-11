@@ -10,7 +10,7 @@ RGB_BYTES = 512 * 512 * 3
 HEADER = struct.Struct("!4sBB16sI")
 REQUEST = struct.Struct("!BBQ")
 METRICS = struct.Struct("!4Q")  # ms, allocated VRAM, reserved VRAM, sampled total device usage
-SECURITY = struct.Struct("!BB")  # seccomp filter count, AppArmor confined flag
+SECURITY = struct.Struct("!BBB")  # seccomp filter count, AppArmor confined flag, Landlock ABI
 MAX_SEED = (1 << 63) - 1
 
 
