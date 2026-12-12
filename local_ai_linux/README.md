@@ -372,7 +372,9 @@ manifest hash, wheel-lock hash, protocol, sandbox version, prompt/compositor
 versions, and fixed inference parameters. The Stage 3C candidate is pinned in
 `backend/app/creative_container_profile.py`. It requires independent approval
 of the exact canonical profile digest in addition to the offline bundle checks.
-The adapter accepts fake mode only. Stage 3C's
+Stage 3E adds a separate opt-in test adapter gated by a disposable PostgreSQL
+cluster and an externally authenticated review record. See the
+[Stage 3E approval package](STAGE3E-APPROVAL.md). Stage 3C's
 full-layer vulnerability scan remains incomplete. GPU driver and device access
 remain a separate attack surface even with network, filesystem and process
 isolation. Synthetic lifecycle evidence does not qualify a real GPU rollout.

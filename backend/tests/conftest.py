@@ -126,8 +126,8 @@ def migration_db(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def postgres_migration_db(monkeypatch):
-    with isolated_postgres_schema() as (url, engine):
+def postgres_migration_db(monkeypatch, request):
+    with isolated_postgres_schema(retain=lambda: getattr(request.node, "retain_gpu_test_evidence", False)) as (url, engine):
         monkeypatch.setattr(settings, "database_url", url.render_as_string(hide_password=False))
         config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
         yield config, engine

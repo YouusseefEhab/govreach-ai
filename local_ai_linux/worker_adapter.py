@@ -1,10 +1,11 @@
-"""Host-only bridge between the creative worker and MPIB. Fake containers only."""
+"""Host-only bridge between the creative worker and MPIB."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from subprocess import SubprocessError
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic
 from uuid import UUID
 
@@ -16,18 +17,22 @@ from .protocol import METRICS, Op, Request, SECURITY
 from .supervisor import LABEL, OP_LIMITS, Client, Docker, RuntimeCanceled, SandboxError, _spec_valid
 
 
-def _name(nonce):
-    return f"marketpilot-stage3d-fake-{nonce.hex}"
-
-
 @dataclass(frozen=True, slots=True)
-class FakeContainerAdapter:
+class WorkerContainerAdapter:
     profile: ContainerProfile
     business_id: UUID
 
-    def __post_init__(self):
-        if self.profile.mode != "fake" or not isinstance(self.business_id, UUID):
-            raise ValueError("Only a fixed synthetic container and business are allowed")
+    def _name(self, nonce):
+        return f"marketpilot-stage3d-fake-{nonce.hex}"
+
+    @contextmanager
+    def _execution(self, docker, nonce):
+        if self.profile.mode != "fake":
+            raise LocalImageUncertain
+        yield None, [True]
+
+    def _observe(self, event, values):
+        pass
 
     @contextmanager
     def _docker(self):
@@ -44,7 +49,7 @@ class FakeContainerAdapter:
 
     def _inspect(self, docker, container, nonce):
         spec = docker.inspect(container)
-        if (spec["Name"] != "/" + _name(nonce) or spec["Image"] != self.profile.image
+        if (spec["Name"] != "/" + self._name(nonce) or spec["Image"] != self.profile.image
                 or (spec["Config"]["Labels"] or {}).get(LABEL + "nonce") != nonce.hex):
             raise LocalImageUncertain
         return spec
@@ -57,34 +62,45 @@ class FakeContainerAdapter:
             raise LocalImageUncertain from error
 
     def generate(self, request, nonce, deadline, active, launching, cleanup):
+        sent = Event()
+        observe = self._observe
+
         class Cancellation:
             def is_set(self):
+                if sent.is_set():
+                    sent.clear()
+                    observe("infer_dispatched", ())
+                    return not active(force=True)
                 return not active()
 
         cancel = Cancellation()
 
         def remaining(operation):
-            seconds = min(8 if operation is Op.LOAD else OP_LIMITS[operation], deadline - monotonic())
+            limit = 8 if operation is Op.LOAD and self.profile.mode == "fake" else OP_LIMITS[operation]
+            seconds = min(limit, deadline - monotonic())
             if seconds <= 0:
                 raise TimeoutError
             return seconds
 
         def receive(operation, reply, payload=b""):
-            return client.exchange(operation, reply, payload, seconds=remaining(operation), cancel=cancel)
+            return client.exchange(operation, reply, payload, seconds=remaining(operation), cancel=cancel,
+                                   sent=sent if operation is Op.INFER else None)
 
         container = process = None
         try:
-            with self._docker() as docker:
+            with self._docker() as docker, self._execution(docker, nonce) as (model, confirmed):
                 try:
-                    docker.verify_image(self.profile.image, "fake", None)
+                    mode = self.profile.mode
+                    docker.verify_image(self.profile.image, mode, self.profile.wheel_lock_sha256)
                     docker.confirm_daemon()
                     if cancel.is_set():
                         raise LocalImageCanceled
                     launching("creating", daemon_id=docker.daemon_id)
-                    container = docker.create(_name(nonce), nonce.hex, self.profile.image, "fake", None)
+                    confirmed[0] = False
+                    container = docker.create(self._name(nonce), nonce.hex, self.profile.image, mode, model)
                     launching("created", container_id=container)
                     spec = self._inspect(docker, container, nonce)
-                    if not _spec_valid(spec, self.profile.image, nonce.hex, "fake", None, docker.apparmor):
+                    if not _spec_valid(spec, self.profile.image, nonce.hex, mode, model, docker.apparmor):
                         raise SandboxError("Container configuration failed validation")
                     docker.confirm_daemon()
                     launching("running")
@@ -94,10 +110,12 @@ class FakeContainerAdapter:
                     seccomp, apparmor, landlock = SECURITY.unpack(receive(Op.PROBE, Op.PROVED))
                     if seccomp < 2 or apparmor != int(docker.apparmor) or landlock < 3:
                         raise SandboxError("Container did not prove its isolation")
-                    receive(Op.LOAD, Op.READY)
+                    self._observe("sandbox", (seccomp, apparmor, landlock))
+                    self._observe("loaded", METRICS.unpack(receive(Op.LOAD, Op.READY)))
                     visual = Request(int(request.subject is VisualSubject.COFFEE),
                                      int(request.palette is VisualPalette.AMBER), request.seed)
                     packet = receive(Op.INFER, Op.IMAGE, visual.pack())
+                    self._observe("image", METRICS.unpack_from(packet))
                     client.finish(seconds=remaining(Op.STOP), cancel=cancel)
                     if monotonic() >= deadline:
                         raise TimeoutError
@@ -117,6 +135,8 @@ class FakeContainerAdapter:
                         finally:
                             exit_code, oom = self._reap(docker, docker.daemon_id, container, nonce)
                             cleanup("stopped")
+                            confirmed[0] = True
+                            self._observe("removed", (exit_code, int(oom)))
                 if exit_code != 0 or oom:
                     raise LocalImageFailed
                 return frame
@@ -128,3 +148,10 @@ class FakeContainerAdapter:
             # The database decides whether proof permits release. A create with
             # no returned ID or unconfirmed cleanup leaves the hold in place.
             raise LocalImageFailed from None
+
+
+@dataclass(frozen=True, slots=True)
+class FakeContainerAdapter(WorkerContainerAdapter):
+    def __post_init__(self):
+        if self.profile.mode != "fake" or not isinstance(self.business_id, UUID):
+            raise ValueError("Only a fixed synthetic container and business are allowed")

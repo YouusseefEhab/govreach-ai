@@ -80,3 +80,27 @@ REAL_CONTAINER_CANDIDATE = ContainerProfile(
     wheel_lock_sha256="5d71b9f803d7b922147c35c635d3d6c801d472e52595a8bd7953ab2f1dcbdbf8",
     model_revision="451f4fe16113bff5a5d2269ed5ad43b0592e9a14",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewedGpuTest:
+    """An explicit test-scope approval and the identity of one disposable cluster."""
+
+    approved_digest: str
+    system_id: str
+    port: int
+    manifest: bytes
+    wheel_lock: bytes
+
+    def __post_init__(self):
+        self.require_profile(REAL_CONTAINER_CANDIDATE)
+        if (not isinstance(self.system_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", self.system_id)
+                or type(self.port) is not int or not 1024 <= self.port <= 65535 or self.port == 5432):
+            raise ValueError("An explicit disposable PostgreSQL cluster is required")
+
+    def require_profile(self, profile):
+        if type(profile) is not ContainerProfile or profile != REAL_CONTAINER_CANDIDATE:
+            raise ValueError("Unapproved real container profile")
+        return profile.verify_gpu_candidate(
+            approved_digest=self.approved_digest, verified_manifest=self.manifest, verified_wheel_lock=self.wheel_lock,
+        )

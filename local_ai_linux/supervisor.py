@@ -18,12 +18,12 @@ from uuid import uuid4
 
 if __package__:
     from .boundary import FAKE_LIMITS, GPU_LIMITS, SHM_LIMIT
-    from .bundle import DIGEST, _regular, verify_model
+    from .bundle import DIGEST, _json, _regular, verify_model
     from .protocol import Failure, METRICS, Op, ProtocolError, SECURITY, Request, receive, send
     from .runtime import GPU_MODES, MODEL_MODES, MODES, PROOF_MODES
 else:
     from boundary import FAKE_LIMITS, GPU_LIMITS, SHM_LIMIT
-    from bundle import DIGEST, _regular, verify_model
+    from bundle import DIGEST, _json, _regular, verify_model
     from protocol import Failure, METRICS, Op, ProtocolError, SECURITY, Request, receive, send
     from runtime import GPU_MODES, MODEL_MODES, MODES, PROOF_MODES
 
@@ -207,27 +207,29 @@ class Client:
         self.available = True
         self.lock = Lock()
 
-    def exchange(self, operation, reply, data=b"", *, seconds=None, cancel=None):
+    def exchange(self, operation, reply, data=b"", *, seconds=None, cancel=None, sent=None):
         timeout = OP_LIMITS[operation] if seconds is None else seconds
         if not 0 < timeout <= OP_LIMITS[operation] or not self.lock.acquire(blocking=False):
             raise SandboxError("Invalid deadline or overlapping operation")
         try:
             if not self.available:
                 raise SandboxError("This runtime session is closed")
-            return self._exchange(operation, reply, data, timeout, cancel)
+            return self._exchange(operation, reply, data, timeout, cancel, sent)
         except BaseException:
             self.available = False
             raise
         finally:
             self.lock.release()
 
-    def _exchange(self, operation, reply, data, seconds, cancel):
+    def _exchange(self, operation, reply, data, seconds, cancel, sent):
         result = Queue(maxsize=1)
         nonce = secrets.token_bytes(16)
 
         def communicate():
             try:
                 send(self.process.stdin, operation, nonce, data)
+                if sent is not None:
+                    sent.set()
                 result.put(receive(self.process.stdout, reply, Op.ERROR, nonce=nonce))
             except (OSError, ProtocolError) as error:
                 result.put(error)
@@ -281,24 +283,40 @@ def _sync_directory(path):
             os.close(descriptor)
 
 
-@contextmanager
-def gpu_hold(nonce, daemon_id, name, confirmed):
+def _gpu_hold_path():
     root = Path.home() / ".marketpilot-stage3b"
-    root.mkdir(mode=0o700, exist_ok=True)
     if any(not _regular(path, directory=True) for path in (root, *root.parents)):
         raise SandboxError("GPU hold directory must be an ordinary local directory")
-    marker = root / "gpu.hold"
+    return root / "gpu.hold"
+
+
+def require_gpu_hold(nonce, daemon_id, name):
+    marker = _gpu_hold_path()
+    if json.loads(_json(marker, limit=1024)) != {"daemon": daemon_id, "name": name, "nonce": nonce}:
+        raise SandboxError("GPU hold belongs to a different attempt")
+    return marker
+
+
+def release_gpu_hold(nonce, daemon_id, name):
+    marker = require_gpu_hold(nonce, daemon_id, name)
+    marker.unlink()
+    _sync_directory(marker.parent)
+
+
+@contextmanager
+def gpu_hold(nonce, daemon_id, name, confirmed):
+    (Path.home() / ".marketpilot-stage3b").mkdir(mode=0o700, exist_ok=True)
+    marker = _gpu_hold_path()
     with marker.open("x", encoding="ascii") as stream:
         json.dump({"daemon": daemon_id, "name": name, "nonce": nonce}, stream)
         stream.flush()
         os.fsync(stream.fileno())
-    _sync_directory(root)
+    _sync_directory(marker.parent)
     try:
         yield
     finally:
         if confirmed[0]:
-            marker.unlink()
-            _sync_directory(root)
+            release_gpu_hold(nonce, daemon_id, name)
 
 
 @contextmanager

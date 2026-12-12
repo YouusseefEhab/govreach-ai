@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.recovery_guard import require_released_database
 from app.creative_background import MAX_SEED, BackgroundRequest, VisualPalette, VisualSubject
-from app.creative_container_profile import ATTEMPT_SECONDS
+from app.creative_container_profile import ATTEMPT_SECONDS, ReviewedGpuTest
 from app.creative_local_image import (
     LocalImageCanceled, LocalImageFailed, LocalImageUnavailable, LocalImageUncertain,
     render_fake, verified_profile, verify_demo_database,
@@ -57,19 +57,39 @@ def scoped(table, business_id, campaign_id):
 
 def _available_image_profile(db, container=None):
     if container is not None:
-        # The fake-container experiment is deliberately injectable only by an
-        # internal test runner. Neither the deployed API nor worker installs it.
-        if (container.profile.mode != "fake" or settings.creative_image_backend != "pillow"
+        # Neither the deployed API nor the worker installs container adapters.
+        if (settings.creative_image_backend != "pillow"
                 or settings.app_env != "development" or settings.auth_registration_enabled
                 or not settings.creative_demo_enabled):
             raise LocalImageUnavailable
         connection = db.connection()
+        real = container.profile.mode == "gpu"
+        if real:
+            review = getattr(container, "review", None)
+            if (type(review) is not ReviewedGpuTest or connection.dialect.name != "postgresql"
+                    or settings.pilot_process is not None or settings.auth_smtp is not None
+                    or settings.auth_mail_transport == "smtp" or settings.auth_mail_smtp_file is not None
+                    or settings.gemini_api_key.get_secret_value()):
+                raise LocalImageUnavailable
+            try:
+                digest = review.require_profile(container.profile)
+            except ValueError:
+                raise LocalImageUnavailable from None
+        elif container.profile.mode != "fake":
+            raise LocalImageUnavailable
         if connection.dialect.name == "postgresql":
             identity = connection.execute(text("SELECT pg_catalog.current_database(), pg_catalog.current_schema()")).one()
             if (connection.dialect.driver != "psycopg" or identity[0] != "marketpilot_integration_test"
                     or not re.fullmatch(r"marketpilot_it_[0-9a-f]{32}", identity[1] or "")
                     or connection.connection.driver_connection.info.hostaddr not in {"127.0.0.1", "::1"}):
                 raise LocalImageUnavailable
+            if real:
+                if connection.connection.driver_connection.info.port != review.port:
+                    raise LocalImageUnavailable
+                system_id = connection.scalar(text("SELECT system_identifier::text FROM pg_catalog.pg_control_system()"))
+                if system_id != review.system_id:
+                    raise LocalImageUnavailable
+                return digest
         elif connection.dialect.name != "sqlite":
             raise LocalImageUnavailable
         return container.profile.digest
@@ -509,9 +529,9 @@ def _render_container(bind, claim, request, container):
 
     next_heartbeat = 0.0
 
-    def active():
+    def active(*, force=False):
         nonlocal next_heartbeat
-        if monotonic() < next_heartbeat:
+        if not force and monotonic() < next_heartbeat:
             return True
         try:
             with Session(bind) as db, db.begin():
@@ -550,7 +570,7 @@ def _render_container(bind, claim, request, container):
 
 
 def recover_container(bind, container, reservation_id):
-    """Explicit recovery of a lost fake attempt by exact engine and container identity."""
+    """Explicit recovery of a lost attempt by exact engine and container identity."""
     def locate(db):
         guard(db)
         _available_image_profile(db, container)

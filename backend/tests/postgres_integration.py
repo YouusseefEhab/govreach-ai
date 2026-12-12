@@ -25,7 +25,7 @@ def require_test_connection(connection, schema=None):
 
 
 @contextmanager
-def isolated_postgres_schema():
+def isolated_postgres_schema(*, retain=lambda: False):
     url = postgres_test_url()
     admin_engine = create_engine(url, hide_parameters=True)
     schema = f"marketpilot_it_{uuid4().hex}"
@@ -44,8 +44,11 @@ def isolated_postgres_schema():
             finally:
                 engine.dispose()
         finally:
-            with admin_engine.begin() as connection:
-                require_test_connection(connection)
-                connection.execute(DropSchema(schema, cascade=True))
+            if retain():
+                print(f"Retained disposable PostgreSQL evidence in {schema}")
+            else:
+                with admin_engine.begin() as connection:
+                    require_test_connection(connection)
+                    connection.execute(DropSchema(schema, cascade=True))
     finally:
         admin_engine.dispose()
