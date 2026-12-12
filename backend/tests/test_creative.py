@@ -1,8 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
+import os
 from pathlib import Path
+import subprocess
+import sys
 from threading import Event
 from uuid import UUID, uuid4
 
@@ -19,13 +23,14 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import Base
 from app.creative_background import BackgroundFrame, RGB_BYTES
-from app.creative_local_image import LocalImageFailed, LocalImageUnavailable, LocalImageUncertain, profile_digest
+from app.creative_container_profile import ATTEMPT_SECONDS, ContainerProfile
+from app.creative_local_image import LocalImageCanceled, LocalImageFailed, LocalImageUnavailable, LocalImageUncertain, profile_digest
 from app.creative_media import DemoImageProvider, InvalidImage, normalize, synthetic_upload, visual
 from app.creative_storage import LocalAssetStore, StorageError
 from app.creative_video import Video, VideoExecutionUncertain
 from app.main import app
 from app.models import AuthSession, Campaign, Membership, SecurityAuditEvent
-from app.models.creative import assets, job_inputs, jobs, objects, plans, reservations, reviews, revision_links, variants
+from app.models.creative import assets, container_attempts, job_inputs, jobs, objects, plans, reservations, reviews, revision_links, variants
 from app.services import auth, creative
 from scripts.creative_manifest import build_manifest, orphaned_keys, verify_manifest
 from scripts.diagnostic_auth import DIAGNOSTIC_ORIGIN, owner_client
@@ -519,6 +524,339 @@ def local_profile(client, test_engine, monkeypatch):
     monkeypatch.setattr(creative, "verified_profile", configured)
     monkeypatch.setattr(creative, "verify_demo_database", isolated)
     return digest
+
+
+@dataclass
+class SimulatedContainer:
+    business_id: UUID
+    profile: ContainerProfile = ContainerProfile("sha256:" + "1" * 64)
+    execute: object = None
+    recover: object = None
+
+    def generate(self, request, nonce, deadline, active, launching, cleanup):
+        assert active()
+        launching("creating", daemon_id="synthetic-test-engine")
+        return self.execute(request, nonce, deadline, active, launching, cleanup)
+
+    def reap(self, daemon, container, nonce):
+        return self.recover(daemon, container, nonce)
+
+
+def inject_container(monkeypatch, container):
+    admit = creative.admit
+
+    def synthetic_admit(*args, **kwargs):
+        return admit(*args, **kwargs, container=container)
+
+    monkeypatch.setattr(creative, "admit", synthetic_admit)
+
+
+def container_state(engine):
+    with engine.connect() as connection:
+        attempt = connection.execute(select(container_attempts)).mappings().one()
+        reservation = connection.execute(select(reservations).where(
+            reservations.c.id == attempt["reservation_id"],
+        )).mappings().one()
+        return attempt, reservation
+
+
+def enter_container(launching):
+    launching("created", container_id="2" * 64)
+    launching("running")
+
+
+def test_real_profile_identity_requires_independent_approval():
+    manifest = b'{"revision":"' + b"a" * 40 + b'"}'
+    lock = b"synthetic locked wheels"
+    profile = ContainerProfile("sha256:" + "b" * 64, "gpu", sha256(manifest).hexdigest(),
+                               sha256(lock).hexdigest(), "a" * 40)
+    assert not profile.real_routing_enabled
+    assert profile.digest != ContainerProfile(profile.image).digest
+    assert profile.verify_gpu_candidate(approved_digest=profile.digest, verified_manifest=manifest,
+                                        verified_wheel_lock=lock) == profile.digest
+    for approval, model, wheels in (("0" * 64, manifest, lock), (profile.digest, b"tampered", lock),
+                                    (profile.digest, manifest, b"tampered")):
+        with pytest.raises(ValueError, match="Unapproved"):
+            profile.verify_gpu_candidate(approved_digest=approval, verified_manifest=model, verified_wheel_lock=wheels)
+
+
+@pytest.mark.parametrize("test_engine", ["63f0a8de2b17"], indirect=True)
+def test_container_migration_preserves_started_stage2_hold(request, client, test_engine, store, local_profile):
+    path, options = create_plan(client)
+    key = uuid4()
+    job = queue(client, path, options, key).json()["id"]
+    claim = creative._claim(test_engine)
+    assert claim["id"] == UUID(job) and claim["local_image_profile_digest"] == local_profile
+    assert creative._prepare(test_engine, claim) is not None
+    with test_engine.connect() as connection:
+        before = connection.execute(select(reservations)).one()
+    fixture = "postgres_migration_db" if request.config.getoption("--postgres-integration") else "migration_db"
+    config, _ = request.getfixturevalue(fixture)
+    command.upgrade(config, "head")
+    with test_engine.connect() as connection:
+        assert connection.execute(select(reservations)).one() == before
+        assert connection.execute(select(container_attempts)).first() is None
+        assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []
+    assert queue(client, path, options, key).json()["id"] == job
+
+
+@pytest.mark.parametrize("locale", ["en", "ar-EG"])
+def test_container_profile_long_cold_start_and_private_review(client, test_engine, store, monkeypatch, locale):
+    container = SimulatedContainer(UUID(client.headers["X-Business-ID"]))
+    inject_container(monkeypatch, container)
+    path, options = create_plan(client)
+    if locale == "ar-EG":
+        plan = client.post(path + "-plans", json={"arabic_copy": ARABIC_COPY}).json()
+        options = {**options, "plan_id": plan["id"], "locale": locale}
+    key = uuid4()
+    assert queue(client, path, {**options, "seed": 123, "provider": "test"}).status_code == 422
+    job = queue(client, path, options, key).json()["id"]
+    assert queue(client, path, options, key).json()["id"] == job
+    assert not creative.process_one(test_engine, store)  # Never fall back.
+    start = auth.utc_now()
+    elapsed = [0]
+    monkeypatch.setattr(creative, "clock", lambda _: start + timedelta(seconds=elapsed[0]))
+    monkeypatch.setattr(creative, "monotonic", lambda: 1000 + elapsed[0])
+
+    def execute(request, nonce, _, active, launching, cleanup):
+        assert 0 <= request.seed < (1 << 63)
+        enter_container(launching)
+        for elapsed[0] in (12, 42, 65, 95, 125):
+            assert active()
+            with test_engine.connect() as connection:
+                assert connection.scalar(select(jobs.c.state)) == "running"
+        attempt, held = container_state(test_engine)
+        assert attempt["nonce"] == nonce and auth.as_utc(attempt["deadline"]) == start + timedelta(seconds=ATTEMPT_SECONDS)
+        assert held["released_at"] is None
+        cleanup("stopping")
+        cleanup("stopped")
+        return BackgroundFrame(b"\x22" * RGB_BYTES)
+
+    container.execute = execute
+    assert creative.process_one(test_engine, store, container=container)
+    [variant] = client.get(path + "-variants").json()
+    assert variant["review_status"] == "draft" and variant["locale"] == locale
+    media = f"/api/v1/businesses/{container.business_id}/creative-assets/{variant['asset_id']}/media"
+    assert client.get(media).headers["content-type"] == "image/png"
+    with owner_client(lambda: Session(test_engine)) as other:
+        assert other.get(media).status_code == 404
+    assert client.patch(path + f"-variants/{variant['id']}/review", json={
+        "decision": "approved", "expected_version": variant["review_version"],
+    }).status_code == 200
+    attempt, slot = container_state(test_engine)
+    assert attempt["phase"] == "stopped" and slot["released_at"] is not None
+
+
+@pytest.mark.parametrize("cause", ["cancel", "expiry", "role", "deleted", "deadline", "stale"])
+def test_container_lost_authority_cannot_publish(client, test_engine, store, monkeypatch, cause):
+    container = SimulatedContainer(UUID(client.headers["X-Business-ID"]))
+    inject_container(monkeypatch, container)
+    path, options = create_plan(client)
+    job = queue(client, path, options).json()["id"]
+    tick = [1000]
+    monkeypatch.setattr(creative, "monotonic", lambda: tick[0])
+
+    def execute(_, __, ___, active, launching, cleanup):
+        enter_container(launching)
+        if cause == "cancel":
+            for _ in range(2):
+                assert client.post(f"{path}-jobs/{job}/cancel").status_code == 200
+        elif cause == "deleted":
+            assert client.delete(path.removesuffix("/creative")).status_code == 204
+        else:
+            with test_engine.begin() as connection:
+                if cause == "expiry":
+                    connection.execute(AuthSession.__table__.update().values(revoked_at=auth.utc_now()))
+                elif cause == "role":
+                    connection.execute(Membership.__table__.update().values(role="viewer"))
+                elif cause == "deadline":
+                    connection.execute(container_attempts.update().values(deadline=auth.utc_now() - timedelta(seconds=1)))
+                else:
+                    connection.execute(jobs.update().values(fence=uuid4()))
+        tick[0] += 6
+        assert not active()
+        cleanup("stopping")
+        cleanup("stopped")
+        raise LocalImageCanceled
+
+    container.execute = execute
+    assert creative.process_one(test_engine, store, container=container)
+    assert_empty(test_engine)
+    attempt, slot = container_state(test_engine)
+    assert attempt["phase"] == "stopped"
+    assert (slot["released_at"] is None) == (cause in {"deleted", "stale"})
+
+
+@pytest.mark.parametrize("loss", ["no_create_id", "daemon_changed", "worker_crash", "cleanup_timeout"])
+def test_container_lost_attempt_requires_exact_stop_proof(client, test_engine, store, monkeypatch, loss):
+    container = SimulatedContainer(UUID(client.headers["X-Business-ID"]))
+    inject_container(monkeypatch, container)
+    path, options = create_plan(client)
+    job = queue(client, path, options).json()["id"]
+
+    def execute(_, __, ___, active, launching, cleanup):
+        if loss == "no_create_id":
+            raise LocalImageFailed
+        enter_container(launching)
+        if loss == "worker_crash":
+            raise WorkerStopped
+        cleanup("stopping")
+        raise LocalImageUncertain
+
+    container.execute = execute
+    if loss == "worker_crash":
+        with pytest.raises(WorkerStopped):
+            creative.process_one(test_engine, store, container=container)
+    else:
+        assert creative.process_one(test_engine, store, container=container)
+    assert_empty(test_engine)
+    attempt, slot = container_state(test_engine)
+    assert slot["released_at"] is None
+    assert client.post(f"{path}-jobs/{job}/retry", headers={"Idempotency-Key": str(uuid4())}).status_code == 409
+
+    def unverified(*_):
+        raise LocalImageUncertain
+
+    container.recover = unverified
+    assert not creative.recover_container(test_engine, container, slot["id"])
+    assert container_state(test_engine)[1]["released_at"] is None
+    if loss == "no_create_id":
+        assert attempt["phase"] == "creating"
+        return
+    if loss == "worker_crash":
+        with test_engine.begin() as connection:
+            connection.execute(jobs.update().values(lease_until=auth.utc_now() - timedelta(seconds=2)))
+
+    def verified(daemon, ident, nonce):
+        assert (daemon, ident, nonce) == (attempt["daemon_id"], attempt["container_id"], attempt["nonce"])
+
+    container.recover = verified
+    assert creative.recover_container(test_engine, container, slot["id"])
+    assert not creative.recover_container(test_engine, container, slot["id"])
+    assert container_state(test_engine)[1]["released_at"] is not None
+    assert client.post(f"{path}-jobs/{job}/retry", headers={"Idempotency-Key": str(uuid4())}).status_code == 202
+
+
+@pytest.mark.parametrize("outcome", ["complete", "cancel", "child_exit", "uncertain_reap"])
+def test_worker_with_actual_fake_container(client, test_engine, store, monkeypatch, outcome):
+    image = os.environ.get("MARKETPILOT_STAGE3D_TEST_FAKE_IMAGE")
+    if not image or test_engine.dialect.name != "postgresql":
+        pytest.skip("Requires an explicit fake image ID and disposable PostgreSQL")
+    from local_ai_linux import supervisor
+    from local_ai_linux.worker_adapter import FakeContainerAdapter
+
+    container = FakeContainerAdapter(ContainerProfile(image), UUID(client.headers["X-Business-ID"]))
+    inject_container(monkeypatch, container)
+    path, options = create_plan(client)
+    job = queue(client, path, options).json()["id"]
+    original = supervisor.Client.exchange
+    reaping = supervisor.Docker.reap
+
+    def exchange(peer, operation, reply, payload=b"", **options):
+        if operation is supervisor.Op.INFER:
+            if outcome == "cancel":
+                with test_engine.begin() as connection:
+                    connection.execute(jobs.update().values(cancel_at=auth.utc_now()))
+                raise supervisor.RuntimeCanceled
+            if outcome == "child_exit":
+                attempt, _ = container_state(test_engine)
+                with container._docker() as other:
+                    other._run("kill", "--signal=KILL", attempt["container_id"])
+        return original(peer, operation, reply, payload, **options)
+
+    def unavailable(*_):
+        raise supervisor.UncertainStop("Synthetic daemon disconnection")
+
+    monkeypatch.setattr(supervisor.Client, "exchange", exchange)
+    if outcome == "uncertain_reap":
+        monkeypatch.setattr(supervisor.Docker, "reap", unavailable)
+    try:
+        assert creative.process_one(test_engine, store, container=container)
+        attempt, slot = container_state(test_engine)
+        assert attempt["container_id"] is not None
+        assert (slot["released_at"] is None) == (outcome == "uncertain_reap")
+        expected = {"complete": "completed", "cancel": "canceled", "child_exit": "failed", "uncertain_reap": "ambiguous"}
+        assert client.get(f"{path}-jobs/{job}").json()["state"] == expected[outcome]
+        assert len(client.get(path + "-variants").json()) == (outcome == "complete")
+    finally:
+        monkeypatch.setattr(supervisor.Docker, "reap", reaping)
+        if outcome == "uncertain_reap":
+            attempt, slot = container_state(test_engine)
+            with pytest.raises(LocalImageUncertain):
+                container.reap("different-daemon", attempt["container_id"], attempt["nonce"])
+            with pytest.raises(LocalImageUncertain):
+                container.reap(attempt["daemon_id"], attempt["container_id"], uuid4())
+            assert container_state(test_engine)[1]["released_at"] is None
+            assert creative.recover_container(test_engine, container, slot["id"])
+    with container._docker() as docker:
+        assert not docker._run("container", "ls", "--all", "--filter", f"id={attempt['container_id']}", "--format", "{{.ID}}").strip()
+
+
+def test_container_slot_is_shared_across_postgres_workers(client, test_engine, store, monkeypatch, tmp_path):
+    if test_engine.dialect.name != "postgresql":
+        pytest.skip("Independent PostgreSQL worker transactions required")
+    container = SimulatedContainer(UUID(client.headers["X-Business-ID"]))
+    inject_container(monkeypatch, container)
+    monkeypatch.setattr(settings, "creative_limits", settings.creative_limits.model_copy(update={"user_active": 2}))
+    path, options = create_plan(client)
+    for _ in range(2):
+        assert queue(client, path, options).status_code == 202
+    entered, release = Event(), Event()
+
+    def execute(_, __, ___, active, launching, cleanup):
+        enter_container(launching)
+        entered.set()
+        assert release.wait(10)
+        raise LocalImageUncertain
+
+    def independent_worker():
+        code = """
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
+from sqlalchemy import create_engine, text
+from app.core.config import settings
+from app.creative_container_profile import ContainerProfile
+from app.creative_storage import LocalAssetStore
+from app.services.creative import process_one
+
+engine = create_engine(os.environ['MP_STAGE3D_WORKER_DATABASE'], hide_parameters=True)
+with engine.connect() as connection:
+    assert connection.execute(text('select current_database(), current_schema()')).one() == (
+        'marketpilot_integration_test', os.environ['MP_STAGE3D_WORKER_SCHEMA'],
+    )
+settings.creative_demo_enabled = True
+profile = ContainerProfile('sha256:' + '1' * 64)
+adapter = SimpleNamespace(profile=profile, business_id=UUID(os.environ['MP_STAGE3D_WORKER_BUSINESS']))
+assert not process_one(engine, LocalAssetStore(Path(os.environ['MP_STAGE3D_WORKER_STORE'])), container=adapter)
+"""
+        with test_engine.connect() as connection:
+            schema = connection.exec_driver_sql("SELECT current_schema()").scalar_one()
+        environment = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR"}} | {
+            "DATABASE_URL": "sqlite+pysqlite:///:memory:",
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            "MP_STAGE3D_WORKER_DATABASE": test_engine.url.render_as_string(hide_password=False),
+            "MP_STAGE3D_WORKER_SCHEMA": schema,
+            "MP_STAGE3D_WORKER_BUSINESS": str(container.business_id),
+            "MP_STAGE3D_WORKER_STORE": str(tmp_path / "media"),
+        }
+        completed = subprocess.run([sys.executable, "-B", "-c", code], cwd=tmp_path, env=environment,
+                                   capture_output=True, timeout=8)
+        return completed.returncode == 0
+
+    container.execute = execute
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        first = workers.submit(creative.process_one, test_engine, store, container=container)
+        try:
+            assert entered.wait(8)
+            others = [workers.submit(independent_worker) for _ in range(2)]
+            assert all(worker.result(timeout=9) for worker in others)
+        finally:
+            release.set()
+        assert first.result(timeout=6)
+    assert not creative.process_one(test_engine, store, container=container)
+    assert container_state(test_engine)[1]["released_at"] is None
 
 
 def test_local_profile_bound_to_replay_retry_and_review(client, test_engine, store, local_profile, monkeypatch):

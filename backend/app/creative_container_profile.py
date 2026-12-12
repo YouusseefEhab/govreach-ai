@@ -1,0 +1,82 @@
+"""Canonical server-owned identities for the Stage 3D worker experiment."""
+
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+import re
+from typing import ClassVar
+
+from app.creative_background import PROMPT_VERSION, RGB_SIZE
+
+
+DIGEST = re.compile(r"[0-9a-f]{64}")
+PROTOCOL = "MPIB-v1-stage3c"
+COMPOSITOR = "pillow-v1"
+BOUNDARY = "stage3c-landlock"
+ATTEMPT_SECONDS = 270
+
+
+def _hex(value):
+    return isinstance(value, str) and DIGEST.fullmatch(value) is not None
+
+
+@dataclass(frozen=True, slots=True)
+class ContainerProfile:
+    image: str
+    mode: str = "fake"
+    model_manifest_sha256: str | None = None
+    wheel_lock_sha256: str | None = None
+    model_revision: str | None = None
+    real_routing_enabled: ClassVar[bool] = False
+
+    def __post_init__(self):
+        if not isinstance(self.image, str) or not self.image.startswith("sha256:") or not _hex(self.image[7:]):
+            raise ValueError("An exact local container image ID is required")
+        model = (self.model_manifest_sha256, self.wheel_lock_sha256, self.model_revision)
+        if self.mode == "fake" and model == (None, None, None):
+            return
+        if (self.mode != "gpu" or not all(_hex(digest) for digest in model[:2])
+                or not isinstance(self.model_revision, str) or not re.fullmatch(r"[0-9a-f]{40}", self.model_revision)):
+            raise ValueError("Invalid reviewed container profile")
+
+    @property
+    def digest(self):
+        payload = {
+            "version": f"stage3d-{self.mode}-v1", "image": self.image,
+            "model_manifest_sha256": self.model_manifest_sha256, "model_revision": self.model_revision,
+            "wheel_lock_sha256": self.wheel_lock_sha256, "boundary": BOUNDARY, "protocol": PROTOCOL,
+            "prompt": PROMPT_VERSION, "compositor": COMPOSITOR,
+            "parameters": {"size": RGB_SIZE, "frames": 1, "seed": "sha256(job UUID and profile digest) low 63 bits",
+                           "attempt_seconds": ATTEMPT_SECONDS,
+                           "steps": 20 if self.mode == "gpu" else 0,
+                           "guidance": "7.5" if self.mode == "gpu" else None,
+                           "precision": "fp16" if self.mode == "gpu" else "rgb8",
+                           "safety_checker_required": self.mode == "gpu"},
+        }
+        return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+    def verify_gpu_candidate(self, *, approved_digest, verified_manifest, verified_wheel_lock):
+        """Compare bytes already verified by the offline bundle tooling to independent approval."""
+        if (self.mode != "gpu" or not _hex(approved_digest) or self.digest != approved_digest
+                or not isinstance(verified_manifest, bytes) or not isinstance(verified_wheel_lock, bytes)
+                or sha256(verified_manifest).hexdigest() != self.model_manifest_sha256
+                or sha256(verified_wheel_lock).hexdigest() != self.wheel_lock_sha256):
+            raise ValueError("Unapproved real container profile")
+        try:
+            revision = json.loads(verified_manifest)["revision"]
+        except (ValueError, TypeError, KeyError):
+            raise ValueError("Invalid verified model manifest") from None
+        if revision != self.model_revision:
+            raise ValueError("Unapproved model revision")
+        return self.digest
+
+
+# Stage 3C hardware candidate. A separate approval must attest to the full
+# profile digest after the offline bundle and image-level audits are complete.
+REAL_CONTAINER_CANDIDATE = ContainerProfile(
+    image="sha256:0b14f641a5e0579d7e2ed1a28c2ab1fda4e47be3c64242d2c8576743808522b0",
+    mode="gpu",
+    model_manifest_sha256="999f1489ec3e42ce17d4217161b2dbf9f26c7169b632a7470cfdff0858a98038",
+    wheel_lock_sha256="5d71b9f803d7b922147c35c635d3d6c801d472e52595a8bd7953ab2f1dcbdbf8",
+    model_revision="451f4fe16113bff5a5d2269ed5ad43b0592e9a14",
+)

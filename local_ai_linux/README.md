@@ -297,3 +297,82 @@ ready, and 783 MiB after verified removal. A fresh container generated a
 frame. The cancellation regression also returned a fresh frame after
 confirmed termination, and the second Docker client was refused while the
 first owned the GPU container slot.
+# Stage 3D worker integration
+
+`worker_adapter.py` runs on the trusted worker host. Only the integration test
+runner injects it into creative admission and processing. There is no browser
+choice, runtime setting, or application route for the container provider. The
+existing Pillow and Stage 2 fake profiles keep their identities. Fixture-backed
+images and videos continue through their existing renderers.
+
+The injected worker accepts only a fixed fake image ID and synthetic business.
+PostgreSQL must be loopback `marketpilot_integration_test` in a randomized
+`marketpilot_it_…` schema. To exercise the complete lifecycle, first use the
+disposable PostgreSQL instructions in the root `README.md` and the
+repository's PostgreSQL test fixture configuration. Use a separate PostgreSQL
+16 container on a random loopback port with its data directory on tmpfs.
+Resolve the local, reviewed fake image to its full `sha256:` image ID and use
+that value in the test environment. No CUDA or model files are needed.
+
+```powershell
+$env:PYTHONPATH = (Get-Location).Path
+$env:MARKETPILOT_STAGE3D_TEST_FAKE_IMAGE = '<reviewed fake image ID>'
+Push-Location backend
+try {
+    .\.venv\Scripts\python.exe -m pytest -q --postgres-integration tests/test_creative.py -k 'container or real_profile'
+} finally {
+    Pop-Location
+}
+```
+
+A creative reservation binds the immutable profile digest. Revision
+`8ea51c427b39` adds one journal entry per started container reservation, with
+the original fence, nonce, deadline, daemon ID and immutable container ID.
+The reservation and journal survive campaign deletion. The worker commits the
+creation intent before calling Docker and the returned ID before authorizing
+start. The job's cancel marker is durable independently of the journal. The
+worker rechecks the session, membership, role, campaign and fence at launch and
+publication and renews the 60-second lease no more than once per five seconds,
+up to a hard 270-second attempt deadline. It does not renew sessions. Write
+transactions acquire user/session, membership, campaign, job and journal locks
+in that order. No database transaction spans the container calls.
+
+```text
+queued -> claimed -> reserved -> creating -> created -> running
+                                                          |
+                                            valid frame + STOP or abort
+                                                          v
+                                   stopped <- verified reap <- stopping
+                                      |
+                   release on final transaction or explicit recovery
+```
+
+Docker receives a fixed synthetic mode, preverified image, and per-run nonce.
+The MPIB payload contains an enum subject, enum palette and internal seed. The
+runtime returns one RGB frame, then must acknowledge STOP, exit successfully,
+and close stdout. The host composes campaign copy only after that exchange and
+cleanup. No model, media, database, Docker socket, host environment or session
+data is mounted or passed to the fake container. Treat the local Docker engine
+and the host-side supervisor as privileged. Never expose the daemon to FastAPI
+or mount its socket in a runtime container.
+
+Timeout, worker disappearance and daemon loss do not clear a reservation.
+An internal integration runner can call `recover_container` once a worker is
+gone or the lease has expired. It requires the recorded daemon, container ID,
+image, name and nonce before terminating and removing the exact container. A
+persisted stop proof can be finalized after a worker restart. An unresolved
+creation intent, an unavailable engine, a missing container before proof, or
+an identity mismatch leaves the slot held. Disabling or removing test wiring
+does not release slots. Preserve the journal and reservations in backups. Stop
+workers before applying the migration or rolling back application code. The
+schema migration is forward-only.
+
+The real-profile format binds the image ID, verified model revision and
+manifest hash, wheel-lock hash, protocol, sandbox version, prompt/compositor
+versions, and fixed inference parameters. The Stage 3C candidate is pinned in
+`backend/app/creative_container_profile.py`. It requires independent approval
+of the exact canonical profile digest in addition to the offline bundle checks.
+The adapter accepts fake mode only. Stage 3C's
+full-layer vulnerability scan remains incomplete. GPU driver and device access
+remain a separate attack surface even with network, filesystem and process
+isolation. Synthetic lifecycle evidence does not qualify a real GPU rollout.

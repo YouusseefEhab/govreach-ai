@@ -28,6 +28,25 @@ GPU_APPROVAL = os.environ.get("MARKETPILOT_LINUX_GPU_APPROVAL")
 
 
 class ContractTests(unittest.TestCase):
+    def test_wrong_nonce_oversized_and_duplicate_frames_are_rejected(self):
+        for data in (HEADER.pack(b"MPIB", 1, Op.IMAGE, b"x" * 16, METRICS.size + RGB_BYTES),
+                     HEADER.pack(b"MPIB", 1, Op.IMAGE, NONCE, METRICS.size + RGB_BYTES + 1),
+                     b"truncated"):
+            with self.subTest(data=data), patch("supervisor.secrets.token_bytes", return_value=NONCE):
+                process = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(data))
+                with self.assertRaises(SandboxError):
+                    Client(process).exchange(Op.INFER, Op.IMAGE, Request(0, 0, 1).pack())
+
+        stdout = BytesIO()
+        send(stdout, Op.IMAGE, NONCE, bytes(METRICS.size + RGB_BYTES))
+        send(stdout, Op.IMAGE, NONCE, bytes(METRICS.size + RGB_BYTES))
+        stdout.seek(0)
+        client = Client(SimpleNamespace(stdin=BytesIO(), stdout=stdout))
+        with patch("supervisor.secrets.token_bytes", return_value=NONCE):
+            client.exchange(Op.INFER, Op.IMAGE, Request(0, 0, 1).pack())
+            with self.assertRaises(SandboxError):
+                client.finish()
+
     def test_audit_materializes_only_expected_package_metadata(self):
         self.assertTrue(allowed_path("var/lib/dpkg/status"))
         self.assertTrue(allowed_path("opt/dependencies/torch-2.14.1+cu126.dist-info/METADATA"))

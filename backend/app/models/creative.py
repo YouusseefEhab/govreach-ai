@@ -189,3 +189,25 @@ reservations = table(
     sa.Index("uq_creative_local_image_slot", "work_units", unique=True,
              postgresql_where=ACTIVE_LOCAL_IMAGE_SLOT, sqlite_where=ACTIVE_LOCAL_IMAGE_SLOT),
 )
+
+# The reservation and its evidence outlive campaign deletion. A job may not be
+# retried in place, so a reservation can own at most one container attempt.
+container_attempts = sa.Table(
+    "creative_container_attempts", Base.metadata,
+    sa.Column("reservation_id", sa.Uuid(), sa.ForeignKey("creative_reservations.id"), primary_key=True),
+    sa.Column("fence", sa.Uuid(), nullable=False),
+    sa.Column("nonce", sa.Uuid(), nullable=False, unique=True),
+    sa.Column("phase", sa.String(10), nullable=False),
+    timestamp("deadline"),
+    sa.Column("daemon_id", sa.String(128)),
+    sa.Column("container_id", sa.String(64), unique=True),
+    sa.CheckConstraint(
+        "(phase = 'reserved' AND daemon_id IS NULL AND container_id IS NULL) OR "
+        "(phase = 'creating' AND daemon_id IS NOT NULL AND container_id IS NULL) OR "
+        "(phase IN ('created','running','stopping') AND daemon_id IS NOT NULL AND container_id IS NOT NULL) OR "
+        "(phase = 'stopped' AND ((daemon_id IS NULL AND container_id IS NULL) OR "
+        "(daemon_id IS NOT NULL AND container_id IS NOT NULL)))",
+        name="ck_creative_container_phase",
+    ),
+    sa.CheckConstraint("container_id IS NULL OR length(container_id) = 64", name="ck_creative_container_id"),
+)

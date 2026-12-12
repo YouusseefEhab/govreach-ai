@@ -16,10 +16,16 @@ from threading import Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
-from boundary import FAKE_LIMITS, GPU_LIMITS, SHM_LIMIT
-from bundle import DIGEST, _regular, verify_model
-from protocol import Failure, METRICS, Op, ProtocolError, SECURITY, Request, receive, send
-from runtime import GPU_MODES, MODEL_MODES, MODES, PROOF_MODES
+if __package__:
+    from .boundary import FAKE_LIMITS, GPU_LIMITS, SHM_LIMIT
+    from .bundle import DIGEST, _regular, verify_model
+    from .protocol import Failure, METRICS, Op, ProtocolError, SECURITY, Request, receive, send
+    from .runtime import GPU_MODES, MODEL_MODES, MODES, PROOF_MODES
+else:
+    from boundary import FAKE_LIMITS, GPU_LIMITS, SHM_LIMIT
+    from bundle import DIGEST, _regular, verify_model
+    from protocol import Failure, METRICS, Op, ProtocolError, SECURITY, Request, receive, send
+    from runtime import GPU_MODES, MODEL_MODES, MODES, PROOF_MODES
 
 
 PREFIX = "marketpilot-stage3b-"
@@ -166,10 +172,13 @@ class Docker:
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 env=self.environment, bufsize=0)
 
+    def confirm_daemon(self):
+        if self._run("info", "--format", "{{.ID}}").decode().strip() != self.daemon_id:
+            raise SandboxError("Docker engine identity changed")
+
     def reap(self, container, nonce):
         try:
-            if self._run("info", "--format", "{{.ID}}").decode().strip() != self.daemon_id:
-                raise SandboxError("Docker engine identity changed")
+            self.confirm_daemon()
             spec = self.inspect(container)
             if spec["Config"]["Labels"].get(LABEL + "nonce") != nonce:
                 raise SandboxError("Refusing to remove another run's container")
@@ -184,6 +193,7 @@ class Docker:
             # Non-force remove also refuses a concurrent start between inspect and remove.
             self._run("container", "rm", container)
             remaining = self._run("container", "ls", "--all", "--filter", f"id={container}", "--format", "{{.ID}}")
+            self.confirm_daemon()
             if remaining.strip():
                 raise SandboxError("Container removal could not be confirmed")
             return state["ExitCode"], bool(state["OOMKilled"])
@@ -239,6 +249,8 @@ class Client:
                 continue
         if cancel and cancel.is_set():
             raise RuntimeCanceled("Runtime canceled")
+        if monotonic() >= deadline:
+            raise TimeoutError(f"Runtime deadline expired in {operation.name}")
         if isinstance(answer, Exception):
             raise SandboxError(f"Missing or invalid runtime response in {operation.name}") from None
         actual, _, packet = answer
@@ -247,8 +259,8 @@ class Client:
             raise Rejected(packet[0])
         return packet
 
-    def finish(self):
-        self.exchange(Op.STOP, Op.STOP)
+    def finish(self, *, seconds=None, cancel=None):
+        self.exchange(Op.STOP, Op.STOP, seconds=seconds, cancel=cancel)
         self._confirm_terminal_reply(0)
 
     def _confirm_terminal_reply(self, expected_exit):

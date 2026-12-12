@@ -31,6 +31,7 @@ TABLES = (
     "generation_quota_state", "generation_reservations", "security_audit_events",
     "creative_plans", "creative_objects", "creative_assets", "creative_jobs", "creative_job_inputs",
     "creative_variants", "creative_review_events", "creative_revision_links", "creative_quota_state", "creative_reservations",
+    "creative_container_attempts",
 )
 FOREIGN_KEYS = {
     ("memberships", "business_id", "businesses", "id", "r"),
@@ -40,6 +41,7 @@ FOREIGN_KEYS = {
     ("auth_sessions", "user_id", "users", "id", "c"),
     ("account_action_tokens", "user_id", "users", "id", "c"),
     ("account_mail_outbox", "token_digest", "account_action_tokens", "digest", "c"),
+    ("creative_container_attempts", "reservation_id", "creative_reservations", "id", "a"),
 }
 
 

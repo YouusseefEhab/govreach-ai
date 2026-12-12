@@ -16,6 +16,7 @@
 !alembic/versions/2ce1d2470fb9_add_creative_video.py
 !alembic/versions/4d3b0b857a12_add_creative_review_history.py
 !alembic/versions/63f0a8de2b17_bind_local_image_reservations.py
+!alembic/versions/8ea51c427b39_record_creative_container_attempts.py
 !alembic/versions/f42bc913a6e0_add_generation_quota.py
 !app/__init__.py
 !app/api/__init__.py

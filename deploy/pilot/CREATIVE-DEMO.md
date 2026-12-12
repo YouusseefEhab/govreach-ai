@@ -48,7 +48,7 @@ shows the deterministic renderer's output.
 
 ## Short video
 
-Use a dedicated demo database upgraded to `63f0a8de2b17` and a trusted local
+Use a dedicated demo database upgraded to `8ea51c427b39` and a trusted local
 Linux Docker engine on AMD64. On Windows, use Docker Desktop in Linux
 container mode. The worker uses the local Desktop pipe on Windows and
 `/var/run/docker.sock` on Linux. Keep the API independent of Docker access.
@@ -118,7 +118,7 @@ Fixture-assisted images and all video use the existing renderer.
 
 Use the existing closed local demo on `https://127.0.0.1:8443` and PostgreSQL
 `marketpilot_creative_demo` on `127.0.0.1:5432`. Use only synthetic campaign
-data. Stop old workers before the isolated migration to `63f0a8de2b17`.
+data. Stop old workers before the isolated migration to `8ea51c427b39`.
 Set these values on the current API and worker launchers:
 
 ```powershell

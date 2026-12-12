@@ -5,12 +5,16 @@ from pathlib import Path
 import sys
 from time import perf_counter, sleep
 
-# -I excludes the script directory. Reintroduce only the read-only application code.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from boundary import prove_boundary
-from bundle import verify_model
-from protocol import Failure, METRICS, Op, REQUEST, RGB_BYTES, RGB_SIZE, SECURITY, Request, receive, send, visual_prompt
+if __package__:
+    from .boundary import prove_boundary
+    from .bundle import verify_model
+    from .protocol import Failure, METRICS, Op, REQUEST, RGB_BYTES, RGB_SIZE, SECURITY, Request, receive, send, visual_prompt
+else:
+    # -I excludes the script directory. Reintroduce only read-only application code.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from boundary import prove_boundary
+    from bundle import verify_model
+    from protocol import Failure, METRICS, Op, REQUEST, RGB_BYTES, RGB_SIZE, SECURITY, Request, receive, send, visual_prompt
 
 
 FAKE_MODES = frozenset({"fake", "fake-stall", "fake-crash", "fake-oom", "fake-cgroup-oom", "fake-checker", "fake-reject"})
