@@ -16,6 +16,7 @@ from audit_inventory import add_debian_inventory, allowed_path
 from bundle import CUDA, HERE, verify_model, verify_wheels
 from protocol import Failure, HEADER, MAX_SEED, METRICS, Op, ProtocolError, RGB_BYTES, Request, receive, send, visual_prompt
 from runtime import CheckerGate, Rejected as FrameRejected, checked_pixels, fake_generate, serve
+from stage_review_model import LEGACY_CACHE_NAME, ModelUnavailable, UntrustedModel, _cache_file, _snapshot
 from supervisor import Client, Docker, Rejected, RuntimeCanceled, SandboxError, UncertainStop, benchmark, gpu_hold, open_runtime
 
 
@@ -28,6 +29,44 @@ GPU_APPROVAL = os.environ.get("MARKETPILOT_LINUX_GPU_APPROVAL")
 
 
 class ContractTests(unittest.TestCase):
+    def test_model_staging_distinguishes_missing_snapshot_from_invalid_artifact(self):
+        manifest = {"repository": "official/model", "revision": "pinned"}
+        with TemporaryDirectory() as directory:
+            hub = Path(directory).resolve()
+            with self.assertRaises(ModelUnavailable):
+                _snapshot(hub, manifest)
+            snapshot = hub / LEGACY_CACHE_NAME / "snapshots" / "pinned"
+            snapshot.mkdir(parents=True)
+            found, blobs = _snapshot(hub, manifest)
+            self.assertEqual(found, snapshot)
+            expected = sha256(b"reviewed").hexdigest()
+            with self.assertRaisesRegex(UntrustedModel, "Artifact missing"):
+                _cache_file(found, blobs, "weights", expected)
+            (snapshot / "weights").write_bytes(b"changed")
+            with self.assertRaisesRegex(UntrustedModel, "SHA-256 differs"):
+                _cache_file(found, blobs, "weights", expected)
+
+    def test_model_staging_accepts_shared_blob_and_rejects_cache_escape(self):
+        with TemporaryDirectory() as directory:
+            hub = Path(directory).resolve()
+            snapshot = hub / "snapshot"
+            blobs = hub / "blobs"
+            snapshot.mkdir()
+            blobs.mkdir()
+            expected = sha256(b"reviewed").hexdigest()
+            shared = blobs / "reviewed"
+            shared.write_bytes(b"reviewed")
+            escape = hub / "outside"
+            escape.write_bytes(b"reviewed")
+            try:
+                (snapshot / "allowed").symlink_to(shared)
+                (snapshot / "escape").symlink_to(escape)
+            except OSError as error:
+                self.skipTest(f"Creating symlinks is unavailable: {error.winerror if os.name == 'nt' else error.errno}")
+            self.assertEqual(_cache_file(snapshot, (blobs,), "allowed", expected), shared)
+            with self.assertRaisesRegex(UntrustedModel, "leaves the allowed blob directories"):
+                _cache_file(snapshot, (blobs,), "escape", expected)
+
     def test_wrong_nonce_oversized_and_duplicate_frames_are_rejected(self):
         for data in (HEADER.pack(b"MPIB", 1, Op.IMAGE, b"x" * 16, METRICS.size + RGB_BYTES),
                      HEADER.pack(b"MPIB", 1, Op.IMAGE, NONCE, METRICS.size + RGB_BYTES + 1),
