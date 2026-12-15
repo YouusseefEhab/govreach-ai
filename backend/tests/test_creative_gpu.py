@@ -5,7 +5,7 @@ from io import BytesIO
 import os
 from pathlib import Path
 from threading import Event
-from time import monotonic
+from time import monotonic, time
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -31,6 +31,27 @@ def gpu_module(monkeypatch):
     return gpu_worker_adapter
 
 
+@pytest.fixture
+def stage3e_preflight(request, gpu_module, tmp_path):
+    from local_ai_linux.stage3e_approval import launched_deadline, read_approval
+    from local_ai_linux.stage3e_run import CLEANUP_RESERVE_SECONDS
+
+    if not request.config.getoption("--postgres-integration"):
+        pytest.fail("Explicit disposable PostgreSQL is required before Stage 3E fixtures")
+    review_file = Path(os.environ["MARKETPILOT_STAGE3E_REVIEW"])
+    approval = read_approval(review_file)
+    deadline = monotonic() + launched_deadline(approval) - time() - CLEANUP_RESERVE_SECONDS
+    if monotonic() >= deadline or not tmp_path.resolve(strict=True).is_relative_to(approval.root / "fixtures"):
+        pytest.fail("Stage 3E deadline or disposable fixture root does not match approval")
+    url = isolated_url()
+    if approval.endpoint != f"{url.host}:{url.port}":
+        pytest.fail("Stage 3E database endpoint does not match approval")
+    proof = gpu_module.DisposablePreflight(approval.daemon_id, approval.postgres_id, approval.system_id, url.port,
+                                          approval.assert_current)
+    request.node.stage3e_context = (approval.root, review_file, deadline)
+    return proof
+
+
 def checked_review(system_id="1", port=65000):
     root = Path(__file__).resolve().parents[2] / "local_ai_linux"
     return ReviewedGpuTest(REAL_CONTAINER_CANDIDATE.digest, system_id, port,
@@ -38,6 +59,7 @@ def checked_review(system_id="1", port=65000):
 
 
 def test_gpu_profile_requires_pinned_bytes_and_separate_live_approval(gpu_module, tmp_path):
+    from local_ai_linux.stage3e_approval import read_approval
     review = checked_review()
     assert review.require_profile(REAL_CONTAINER_CANDIDATE) == REAL_CONTAINER_CANDIDATE.digest
     assert not REAL_CONTAINER_CANDIDATE.real_routing_enabled
@@ -48,11 +70,11 @@ def test_gpu_profile_requires_pinned_bytes_and_separate_live_approval(gpu_module
     with pytest.raises(ValueError):
         ReviewedGpuTest(review.approved_digest, "1", 5432, review.manifest, review.wheel_lock)
     with pytest.raises(OSError):
-        gpu_module.read_external_review(tmp_path / "missing-review.json")
+        read_approval(tmp_path / "missing-review.json")
     pending = tmp_path / "pending-review.json"
     pending.write_text('{"decision":"pending"}', encoding="ascii")
-    with pytest.raises(ValueError, match="Independent approval"):
-        gpu_module.read_external_review(pending)
+    with pytest.raises(ValueError, match="authenticated approval"):
+        read_approval(pending)
 
 
 @pytest.mark.parametrize("unsafe", ["alias", "persistent_volume", "external_port", "wrong_target"])
@@ -61,7 +83,8 @@ def test_gpu_postgres_verification_refuses_non_disposable_targets(gpu_module, un
     name = "marketpilot-stage3e-pg-" + "3" * 32
     spec = {
         "Name": "/" + name,
-        "Config": {"Image": gpu_module.TEST_POSTGRES_IMAGE, "Labels": {gpu_module.TEST_POSTGRES_LABEL: name}},
+        "Config": {"Image": gpu_module.TEST_POSTGRES_IMAGE, "Labels": {gpu_module.TEST_POSTGRES_LABEL: name},
+                   "Env": ["PGDATA=/var/lib/postgresql/data"]},
         "State": {"Running": True},
         "HostConfig": {"AutoRemove": True, "Tmpfs": {"/var/lib/postgresql/data": "rw,nosuid,nodev,size=256m"}},
         "Mounts": [],
@@ -86,11 +109,12 @@ def test_gpu_host_hold_requires_matching_exit_proof(gpu_module, monkeypatch, tmp
     from local_ai_linux import supervisor
 
     monkeypatch.setattr(supervisor.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(gpu_module, "gettempdir", lambda: str(tmp_path))
-    monkeypatch.setattr(gpu_module, "read_external_review", lambda _: REAL_CONTAINER_CANDIDATE.digest)
+    monkeypatch.setattr(gpu_module.GpuTestContainerAdapter, "_assert_review", lambda _: None)
+    preflight = SimpleNamespace(assert_authorized=lambda: None, check_target=lambda _: None, daemon_id="synthetic-engine")
     model = tmp_path / (gpu_module.STAGING_PREFIX + "simulated") / "bundle"
     adapter = gpu_module.GpuTestContainerAdapter(
-        REAL_CONTAINER_CANDIDATE, uuid4(), checked_review(), tmp_path / "unused-review", model,
+        REAL_CONTAINER_CANDIDATE, uuid4(), checked_review(), preflight, None, tmp_path / "unused-review", tmp_path, model,
+        monotonic() + 60,
     )
     nonce = uuid4()
     ident = "8" * 64
@@ -178,13 +202,12 @@ def test_real_profile_fencing_on_disposable_postgres_with_simulated_inference(cl
 
 
 @pytest.mark.skipif(os.environ.get("MARKETPILOT_STAGE3E_RUN") != "1", reason="Independent GPU test opt-in required")
+@pytest.mark.stage3e_hardware
 @pytest.mark.parametrize("cancel", [False, True], ids=["one-reviewed-draft", "one-cancellation"])
-def test_gpu_disposable_hardware(request, client, test_engine, store, monkeypatch, gpu_module, cancel):
+def test_gpu_disposable_hardware(request, client, test_engine, store, monkeypatch, gpu_module, stage3e_preflight, cancel):
     if test_engine.dialect.name != "postgresql":
         pytest.fail("Explicit disposable PostgreSQL is required for Stage 3E")
-    for key in ("MARKETPILOT_STAGE3E_REVIEW", "MARKETPILOT_STAGE3E_MODEL", "MARKETPILOT_STAGE3E_POSTGRES_ID"):
-        if not os.environ.get(key):
-            pytest.fail("Independent review, offline model, and disposable PostgreSQL evidence are required")
+    root, review_file, deadline = request.node.stage3e_context
     seen = {}
     elapsed = {}
     business = UUID(client.headers["X-Business-ID"])
@@ -214,8 +237,8 @@ def test_gpu_disposable_hardware(request, client, test_engine, store, monkeypatc
             assert client.post(job_path + "/cancel").status_code == 200
 
     with gpu_module.staged_gpu_test(
-        review_file=Path(os.environ["MARKETPILOT_STAGE3E_REVIEW"]), model=Path(os.environ["MARKETPILOT_STAGE3E_MODEL"]),
-        postgres=os.environ["MARKETPILOT_STAGE3E_POSTGRES_ID"], port=isolated_url().port,
+        preflight=stage3e_preflight, url=isolated_url(), review_file=review_file, root=root, deadline=deadline,
+        model=Path(os.environ["MARKETPILOT_STAGE3E_MODEL"]),
         business_id=business, observe=observe,
     ) as adapter:
         inject_container(monkeypatch, adapter)
@@ -240,7 +263,6 @@ def test_gpu_disposable_hardware(request, client, test_engine, store, monkeypatc
         with adapter._docker() as docker:
             assert not docker._run("container", "ls", "--all", "--filter", f"id={attempt['container_id']}",
                                    "--format", "{{.ID}}").strip()
-        request.node.retain_gpu_test_evidence = False
         drafts = client.get(path + "-variants").json()
         if cancel:
             assert dispatched.is_set() and "image" not in seen and drafts == []
@@ -258,6 +280,7 @@ def test_gpu_disposable_hardware(request, client, test_engine, store, monkeypatc
             assert client.patch(path + f"-variants/{draft['id']}/review", json={
                 "decision": "approved", "expected_version": draft["review_version"],
             }).status_code == 200
+        request.node.retain_gpu_test_evidence = False
         print({"canceled": cancel, "load_metrics": seen["loaded"], "image_metrics": seen.get("image"),
                "boundary": seen["sandbox"], "renewed_seconds": (renewed_lease - prepared_lease).total_seconds(),
                "runtime_seconds": round(elapsed["removed"] - elapsed["sandbox"], 3)})

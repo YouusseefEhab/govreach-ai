@@ -47,13 +47,29 @@ ARABIC_COPY = {"headline": "معجنات Cairo 24", "description": "استلم �
 
 @pytest.fixture
 def test_engine(request):
+    if request.node.get_closest_marker("stage3e_hardware") and not request.config.getoption("--postgres-integration"):
+        pytest.fail("Explicit disposable PostgreSQL is required before Stage 3E fixtures")
     fixture = "postgres_migration_db" if request.config.getoption("--postgres-integration") else "migration_db"
     config, engine = request.getfixturevalue(fixture)
-    command.upgrade(config, "b7e4c92af016")
+    preflight = config.attributes.get("stage3e_preflight")
+
+    def upgrade(revision):
+        if preflight is None:
+            command.upgrade(config, revision)
+            return
+        preflight.check_target(engine.url)
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            try:
+                command.upgrade(config, revision)
+            finally:
+                config.attributes.pop("connection")
+
+    upgrade("b7e4c92af016")
     with Session(engine) as db, db.begin():
         db.add_all(Campaign(title=f"Legacy quarantine {number}", objective="Unassigned") for number in range(3))
     target = getattr(request, "param", "head")
-    command.upgrade(config, target)
+    upgrade(target)
     with engine.connect() as connection:
         if target == "head":
             assert compare_metadata(MigrationContext.configure(connection), Base.metadata) == []

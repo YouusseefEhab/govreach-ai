@@ -40,8 +40,30 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    config.addinivalue_line("markers", "stage3e_hardware: requires authenticated disposable preflight")
     if config.getoption("--postgres-integration"):
         postgres_test_url()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    if os.environ.get("MARKETPILOT_STAGE3E_RUN") != "1":
+        return
+    from local_ai_linux.stage3e_approval import launched_deadline, read_approval
+
+    path = os.environ.get("MARKETPILOT_STAGE3E_REVIEW")
+    if not path:
+        raise pytest.UsageError("Stage 3E requires the bounded approval launcher")
+    try:
+        approval = read_approval(Path(path))
+        launched_deadline(approval)
+    except (ValueError, OSError) as error:
+        raise pytest.UsageError(str(error)) from None
+    expected = [f"test_gpu_disposable_hardware[{case}]" for case in approval.cases]
+    if (not config.getoption("--postgres-integration") or config.getoption("maxfail") != 1
+            or [item.name for item in items] != expected
+            or any(item.path.name != "test_creative_gpu.py" or not item.get_closest_marker("stage3e_hardware") for item in items)):
+        raise pytest.UsageError("Stage 3E requires only the authorized sequential cases and stop-on-first-failure")
 
 
 @pytest.fixture(autouse=True)
@@ -127,9 +149,14 @@ def migration_db(tmp_path, monkeypatch):
 
 @pytest.fixture
 def postgres_migration_db(monkeypatch, request):
-    with isolated_postgres_schema(retain=lambda: getattr(request.node, "retain_gpu_test_evidence", False)) as (url, engine):
+    protected = request.node.get_closest_marker("stage3e_hardware") is not None
+    preflight = request.getfixturevalue("stage3e_preflight") if protected else None
+    with isolated_postgres_schema(retain=lambda: getattr(request.node, "retain_gpu_test_evidence", False),
+                                  preflight=preflight) as (url, engine):
         monkeypatch.setattr(settings, "database_url", url.render_as_string(hide_password=False))
         config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+        if preflight is not None:
+            config.attributes["stage3e_preflight"] = preflight
         yield config, engine
 
 

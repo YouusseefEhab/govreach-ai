@@ -157,19 +157,30 @@ docker scout cves --platform linux/amd64 --exit-code --format sarif --output fin
 Scout exit 2 indicates findings. A scan failure or timeout does not constitute
 a finding set. [Docker Scout archive scan reference](https://docs.docker.com/reference/cli/docker/scout/cves/)
 
+The critical-path remediation re-inspected the same local Linux AMD64 image
+ID and lock label, and retried Scout `1.24.0` against that immutable ID with
+an isolated temporary cache and a 180-second limit. It timed out at `Storing
+image for indexing` and returned no SARIF result. The prior Grype layer limit,
+Perl package evidence, and shared WSL2/NVIDIA exposure remain open for review.
+The host still reports RTX 3060 Laptop GPU, driver `610.60`, and 6,144 MiB VRAM.
+
 ## Proposed execution scope and recovery
 
-Authorize only `stage3e-disposable-synthetic-only`. The opt-in suite contains
-one attempt intended to seal and review a synthetic draft and one request
-intended to cancel after INFER dispatch. Each uses a disposable PostgreSQL 16
+The scope is `stage3e-disposable-synthetic-only`. A single-use authorization
+can cover one attempt to seal and review a synthetic draft, with an optional
+second case that cancels after INFER dispatch. The first case must pass before
+the second begins. Each uses a disposable PostgreSQL 16
 cluster at revision `8ea51c427b39`, a randomized `marketpilot_it_…` schema and a
 temporary private media root. No changes to existing databases or media are
 in scope. Browser and API callers cannot select the GPU provider.
 
-The host adapter first checks the PostgreSQL container's immutable ID,
-synthetic name and label, pinned image, tmpfs data directory and random
-loopback port. The application verifies the PostgreSQL system ID, database
-name, schema and connection port before admission, claiming or publication.
+The opt-in fixture verifies the signed scope, approved isolation root, Docker
+daemon, pinned image, exact PostgreSQL container, tmpfs data directory and
+random loopback port before creating an engine or writing to the database.
+The subsequent connection checks verify PostgreSQL's system ID, database,
+schema, user and endpoint on the same connection before work can proceed.
+Alembic receives that guarded connection. The application repeats its existing
+database scope checks before admission, claiming and publication.
 It uses the Stage 3D journal and global reservation index. The same host marker
 and fixed container name used by Stage 3C also serialize access across
 clusters and separate Docker clients.
@@ -182,6 +193,15 @@ The prior proof used the runtime's CUDA allocator guard and bounded GPU memory
 sampling. Record the live lease progression, load and inference times, and
 allocator and device measurements. Use host GPU activity evidence if claiming
 cancellation during CUDA execution. An INFER write proves IPC dispatch only.
+
+The Windows launcher also uses the shorter of the signed run budget (up to
+900 seconds) and time to approval expiry. It reserves the final 60 seconds for
+cleanup. The worker combines this deadline with its per-attempt bounds. A
+kill-on-close Windows Job Object contains the test process and host-side Docker
+clients. The test process waits for assignment before starting pytest. A lost
+watchdog or hard timeout stops the host-side process tree. Docker owns the
+container separately. Any unconfirmed container or driver state requires
+reconciliation, with the durable holds and staging evidence preserved.
 
 On failure or user cancellation, stop the attached CLI and verify the exact
 container's daemon, immutable ID, image, name and nonce. Require an exited
@@ -216,14 +236,19 @@ scope cannot enable real GPU routing in the synthetic demo.
   fake container after `docker info` failed. The separate rerun passed, and
   the exited fake container was verified by full ID and nonce and removed.
   No GPU test was executed during this review. [Baseline CI](https://github.com/YouusseefEhab/govreach-ai/actions/runs/49019123402)
+- The critical-path regression run passed 102 tests against disposable
+  PostgreSQL with two GPU cases skipped. Five negative preflight cases
+  covered invalid approval, daemon, endpoint, cluster and actual connection
+  identity. They executed no write statements. The connection-binding
+  regression migrated the intended schema on the guarded connection. The
+  Windows watchdog was exercised with a synthetic process and descendant.
 
 ## Reviewer record
 
-These fields are for an independent reviewer. Leave the record absent until
-the reviewer has examined the exact candidate and accepted the bounded scope.
-The operator must authenticate the record against the review system before use.
-The harness validates its content and digest. It has no reviewer trust store or
-signature-verification service.
+Leave all approval fields blank until the independent reviewer and project
+owner examine the exact candidate and record their separate decisions through
+the review system. The current trust maps in `stage3e_approval.py` are empty.
+The launcher therefore rejects all live authorizations in this checkout.
 
 | Independent reviewer entry | Recorded value |
 | --- | --- |
@@ -233,37 +258,66 @@ signature-verification service.
 | Signature | |
 | Authorized scope | |
 | Authenticated decision reference | |
+| Project-owner identity | |
+| Project-owner acceptance | |
+| Project-owner decision date | |
+| Project-owner signature | |
 
-| External JSON field | Required value |
-| --- | --- |
-| `reviewer` | Independent reviewer's identity |
-| `decision` | Reviewer's decision. The harness accepts only `approved` |
-| `approved_on` | Reviewer's ISO date, `YYYY-MM-DD` |
-| `scope` | `stage3e-disposable-synthetic-only` |
-| `profile_digest` | The exact canonical profile reviewed above |
-| `evidence_ref` | Review record or decision reference that the operator can authenticate |
+### Obtaining and verifying the authorization
 
-After independent approval, use an ordinary offline model directory containing
-exactly the manifest files. Prepare a dedicated PostgreSQL container named
-`marketpilot-stage3e-pg-` followed by a fresh 32-character hex UUID and set
-label `org.marketpilot.stage3e.postgres` to that name. Use the exact PostgreSQL
-image in `gpu_worker_adapter.py`, `--rm`, `--publish 127.0.0.1::5432`, and
-`--tmpfs /var/lib/postgresql/data:rw,nosuid,nodev,size=256m`. Use only synthetic
-database credentials and the standard `MARKETPILOT_TEST_DATABASE_URL` with the
-new assigned port. From `backend/`, the reviewed operator can set the following
-process-local values and run the two cases. The normal CI and test commands
-leave them unset.
+1. Resolve the full-layer scan and driver findings with the independent
+   reviewer. Have an authorized maintainer verify the reviewer's and project
+   owner's existing public-key fingerprints through the review system. The
+   maintainer can then add the two distinct SHA-256 fingerprints of the raw
+   32-byte Ed25519 public keys and the authenticated identities to the respective
+   trust maps in a reviewed commit. Sign only after that commit is fixed. Keep
+   private keys in their existing signing systems.
+2. Use an ordinary offline model directory verified against the pinned manifest.
+   Prepare a fresh, dedicated PostgreSQL container named `marketpilot-stage3e-pg-`
+   followed by a 32-character hex UUID. Set `org.marketpilot.stage3e.postgres`
+   to that name. Use `TEST_POSTGRES_IMAGE` from `gpu_worker_adapter.py`, `--rm`,
+   `--publish 127.0.0.1::5432`, and
+   `--tmpfs /var/lib/postgresql/data:rw,nosuid,nodev,size=256m`. Use synthetic
+   credentials for `marketpilot_test` on `marketpilot_integration_test` and set
+   `MARKETPILOT_TEST_DATABASE_URL` in this shell using the assigned port. Keep the
+   Docker daemon and this tmpfs instance alive throughout review and execution.
+3. Choose a fresh 32-character lowercase hex `approval_id`. Create an empty,
+   ordinary directory outside the checkout named `marketpilot-stage3e-run-`
+   followed by that ID. Protect this root and the external replay ledger with
+   operating-system permissions. Initialize the replay ledger once, save its
+   reported `ledger_id`, and use `describe` to obtain the live binding values.
+   Never reset or roll back a ledger to reuse an approval. If it is missing or
+   its identity changes, stop and obtain a fresh review after reconciliation.
 
 ```powershell
-$env:MARKETPILOT_STAGE3E_REVIEW = '<absolute path to independently supplied record>'
-$env:MARKETPILOT_STAGE3E_MODEL = '<absolute path to verified offline model directory>'
-$env:MARKETPILOT_STAGE3E_POSTGRES_ID = '<full ID of the disposable PostgreSQL container>'
-$env:MARKETPILOT_STAGE3E_RUN = '1'
-try {
-    .\.venv\Scripts\python.exe -B -m pytest -q -s --postgres-integration tests/test_creative_gpu.py -k disposable_hardware
-} finally {
-    'RUN','REVIEW','MODEL','POSTGRES_ID' | ForEach-Object {
-        Remove-Item -LiteralPath "Env:MARKETPILOT_STAGE3E_$_" -ErrorAction SilentlyContinue
-    }
-}
+$env:PYTHONPATH = "$PWD\backend;$PWD"
+.\backend\.venv\Scripts\python.exe -B -m local_ai_linux.stage3e_run init-ledger
+.\backend\.venv\Scripts\python.exe -B -m local_ai_linux.stage3e_run describe --root $root --postgres $containerId
+```
+
+4. Prepare the external JSON object with `payload` and `signatures`. The payload
+   has exactly `approval_id`, `scope`, `commit`, `image`, `profile_digest`,
+   `host_id`, `daemon_id`, `postgres_id`, `system_id`, `endpoint`, `root`, `root_id`,
+   `ledger_id`, `expires_at`, `cases`, `wall_seconds`, `independent_reviewer`, and
+   `project_owner`. Use the exact stage scope, the live binding from `describe`,
+   the pinned image and profile in this package, a UTC `YYYY-MM-DDTHH:MM:SSZ`
+   expiry, and an integer wall budget from 61 to 900 seconds. `cases` is
+   `['one-reviewed-draft']` or `['one-reviewed-draft', 'one-cancellation']` as a JSON
+   array. Each role object has `identity` and `decision`. The reviewer decision
+   must be `approved`, and the project-owner decision must be `accepted`.
+5. Have both parties sign the same bytes using their respective existing
+   Ed25519 signing systems. The signing message is
+   `b"marketpilot.stage3e.approval.v1\n" + json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")`.
+   Each entry in `signatures`, keyed by its role, has `public_key` and `signature`
+   encoded as lowercase hex. Preserve the final envelope byte-for-byte outside
+   the checkout. Record both decisions and their evidence in the review system.
+6. Run `verify` from the checkout root. It validates both signatures, the live
+   identity, and the unused ledger record. After explicit authorization, run
+   the bounded launcher. It consumes the approval in a durable transaction
+   before handing execution to pytest. An interrupted, failed, or timed-out
+   launch burns that approval. A direct pytest invocation cannot start the cases.
+
+```powershell
+.\backend\.venv\Scripts\python.exe -B -m local_ai_linux.stage3e_run verify --review $reviewFile
+.\backend\.venv\Scripts\python.exe -B -m local_ai_linux.stage3e_run run --review $reviewFile --model $verifiedModel
 ```

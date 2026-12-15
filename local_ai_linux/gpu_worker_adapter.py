@@ -2,45 +2,67 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date
-import json
 from pathlib import Path
 import re
 import shutil
-from tempfile import TemporaryDirectory, gettempdir, mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
+from time import monotonic
 from typing import Callable
 from uuid import UUID
+
+from sqlalchemy import text
 
 from app.creative_container_profile import REAL_CONTAINER_CANDIDATE, ReviewedGpuTest
 from app.creative_local_image import LocalImageUncertain
 
 from .bundle import DIGEST, HERE, _json, _regular, verify_model
+from .stage3e_approval import launched_deadline, read_approval
 from .supervisor import PREFIX, Docker, SandboxError, gpu_hold, release_gpu_hold, require_gpu_hold
 from .worker_adapter import WorkerContainerAdapter
 
 
-REVIEW_SCOPE = "stage3e-disposable-synthetic-only"
 TEST_POSTGRES_IMAGE = "docker.io/library/postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a"
 TEST_POSTGRES_LABEL = "org.marketpilot.stage3e.postgres"
 STAGING_PREFIX = "marketpilot-stage3e-model-"
+TEST_DB = "marketpilot_integration_test"
 
 
-def read_external_review(path):
-    if not path.is_absolute() or path != path.resolve(strict=True) or path.is_relative_to(HERE.parent):
-        raise ValueError("Supply the independent review record outside the repository")
-    if any(not _regular(parent, directory=True) for parent in path.parents):
-        raise ValueError("The independent review record must be in an ordinary local directory")
-    record = json.loads(_json(path, limit=4096))
-    fields = {"reviewer", "decision", "approved_on", "scope", "profile_digest", "evidence_ref"}
-    if (not isinstance(record, dict) or set(record) != fields or record["decision"] != "approved"
-            or record["scope"] != REVIEW_SCOPE or record["profile_digest"] != REAL_CONTAINER_CANDIDATE.digest
-            or any(not isinstance(record[key], str) or not 1 <= len(record[key].strip()) <= 240
-                   or not record[key].isprintable() for key in ("reviewer", "evidence_ref"))
-            or not isinstance(record["approved_on"], str)
-            or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", record["approved_on"])
-            or date.fromisoformat(record["approved_on"]) > date.today()):
-        raise ValueError("Independent approval for the exact synthetic test scope is required")
-    return record["profile_digest"]
+@dataclass(frozen=True, slots=True)
+class DisposablePreflight:
+    """Read-only identity checks used before fixture writes and on actual connections."""
+
+    daemon_id: str
+    container_id: str
+    system_id: str
+    port: int
+    assert_authorized: Callable[[], None]
+
+    def check_target(self, url):
+        self.assert_authorized()
+        if (url.drivername, url.host, url.port, url.database, url.username) != (
+            "postgresql+psycopg", "127.0.0.1", self.port, TEST_DB, "marketpilot_test",
+        ):
+            raise ValueError("The Stage 3E database endpoint changed")
+        with TemporaryDirectory(prefix="marketpilot-stage3e-docker-") as config:
+            docker = Docker(Path(config))
+            if docker.daemon_id != self.daemon_id or disposable_cluster_id(docker, self.container_id, self.port) != self.system_id:
+                raise ValueError("The Stage 3E disposable cluster changed")
+            profile = REAL_CONTAINER_CANDIDATE
+            docker.verify_image(profile.image, "gpu", profile.wheel_lock_sha256)
+
+    def check_connection(self, connection, schema):
+        self.assert_authorized()
+        if connection.dialect.name != "postgresql" or connection.dialect.driver != "psycopg":
+            raise ValueError("Stage 3E requires the verified PostgreSQL connection")
+        info = connection.connection.driver_connection.info
+        if (info.hostaddr, info.port, info.dbname, info.user) != ("127.0.0.1", self.port, TEST_DB, "marketpilot_test"):
+            raise ValueError("The Stage 3E database connection changed")
+        actual = connection.execute(text(
+            "SELECT pg_catalog.current_database(), pg_catalog.current_schema(), system_identifier::text "
+            "FROM pg_catalog.pg_control_system()"
+        )).one()
+        if actual != (TEST_DB, schema, self.system_id):
+            raise ValueError("The Stage 3E database, schema or system identifier changed")
 
 
 def disposable_cluster_id(docker, container, port):
@@ -53,10 +75,13 @@ def disposable_cluster_id(docker, container, port):
     tmpfs = spec["HostConfig"]["Tmpfs"] or {}
     ports = spec["NetworkSettings"]["Ports"]
     limits = set(tmpfs.get("/var/lib/postgresql/data", "").split(","))
+    pgdata = [field for field in spec["Config"].get("Env", []) if field.startswith("PGDATA=")]
     if (not re.fullmatch(r"/marketpilot-stage3e-pg-[0-9a-f]{32}", name)
             or labels.get(TEST_POSTGRES_LABEL) != name[1:] or spec["Config"]["Image"] != TEST_POSTGRES_IMAGE
             or not spec["State"]["Running"] or not spec["HostConfig"]["AutoRemove"]
             or not {"rw", "nosuid", "nodev", "size=256m"} <= limits
+            or pgdata != ["PGDATA=/var/lib/postgresql/data"]
+            or spec["HostConfig"].get("Binds") or spec["HostConfig"].get("VolumesFrom")
             or any(mount["Type"] != "tmpfs" for mount in spec["Mounts"])
             or ports != {"5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]}):
         raise ValueError("PostgreSQL test container identity or isolation does not match")
@@ -78,8 +103,12 @@ def _ignore_observation(_event, _values):
 @dataclass(frozen=True, slots=True)
 class GpuTestContainerAdapter(WorkerContainerAdapter):
     review: ReviewedGpuTest
+    preflight: DisposablePreflight
+    url: object
     review_file: Path
+    root: Path
     model: Path
+    host_deadline: float
     observe: Callable[[str, tuple[int, ...]], None] = _ignore_observation
     pending: set[UUID] = field(default_factory=set, init=False, repr=False, compare=False)
 
@@ -87,10 +116,9 @@ class GpuTestContainerAdapter(WorkerContainerAdapter):
         if type(self.review) is not ReviewedGpuTest or not isinstance(self.business_id, UUID):
             raise ValueError("An independently reviewed synthetic scope is required")
         self.review.require_profile(self.profile)
-        if read_external_review(self.review_file) != self.review.approved_digest:
-            raise ValueError("Independent GPU test approval differs")
+        self.preflight.assert_authorized()
         if (self.model.name != "bundle" or not self.model.parent.name.startswith(STAGING_PREFIX)
-                or self.model.parent.parent != Path(gettempdir()).resolve(strict=True)):
+                or self.model.parent.parent != self.root):
             raise ValueError("Only disposable verified model staging can be mounted")
 
     def _name(self, nonce):
@@ -99,10 +127,17 @@ class GpuTestContainerAdapter(WorkerContainerAdapter):
     def _observe(self, event, values):
         self.observe(event, values)
 
+    def _assert_review(self):
+        approval = read_approval(self.review_file)
+        launched_deadline(approval)
+        _match_preflight(approval, self.preflight, self.url, self.root)
+
     @contextmanager
     def _execution(self, docker, nonce):
-        if read_external_review(self.review_file) != self.review.approved_digest:
-            raise ValueError("Independent GPU test approval differs")
+        self._assert_review()
+        self.preflight.check_target(self.url)
+        if docker.daemon_id != self.preflight.daemon_id or monotonic() >= self.host_deadline:
+            raise ValueError("Stage 3E daemon or wall-clock preflight failed")
         confirmed = [True]
         try:
             with gpu_hold(nonce.hex, docker.daemon_id, self._name(nonce), confirmed):
@@ -125,30 +160,48 @@ class GpuTestContainerAdapter(WorkerContainerAdapter):
             raise LocalImageUncertain from error
 
 
+def _match_preflight(approval, preflight, url, root):
+    if (approval.daemon_id, approval.postgres_id, approval.system_id, approval.endpoint, approval.root) != (
+        preflight.daemon_id, preflight.container_id, preflight.system_id, f"{url.host}:{url.port}", root,
+    ):
+        raise ValueError("The approved Stage 3E test target changed")
+
+
 @contextmanager
-def staged_gpu_test(*, review_file, model, postgres, port, business_id, observe=_ignore_observation):
+def staged_gpu_test(*, preflight, url, review_file, root, deadline, model, business_id, observe=_ignore_observation):
     """Verify operator-supplied evidence before creating a model mount or starting any child."""
-    digest = read_external_review(review_file)
+    approval = read_approval(review_file)
+    launched_deadline(approval)
+    _match_preflight(approval, preflight, url, root)
+    preflight.check_target(url)
+    if monotonic() >= deadline:
+        raise TimeoutError("Stage 3E staging deadline expired")
+    digest = REAL_CONTAINER_CANDIDATE.digest
     manifest = _json(HERE / "model_manifest.json")
     lock = _json(HERE / "linux-amd64-cu126.lock.json")
     REAL_CONTAINER_CANDIDATE.verify_gpu_candidate(approved_digest=digest, verified_manifest=manifest, verified_wheel_lock=lock)
     with TemporaryDirectory(prefix="marketpilot-stage3e-docker-") as config:
         docker = Docker(Path(config))
+        if docker.daemon_id != preflight.daemon_id:
+            raise ValueError("Stage 3E daemon changed")
         docker.verify_image(REAL_CONTAINER_CANDIDATE.image, "gpu", REAL_CONTAINER_CANDIDATE.wheel_lock_sha256)
-        system_id = disposable_cluster_id(docker, postgres, port)
-    review = ReviewedGpuTest(digest, system_id, port, manifest, lock)
+    review = ReviewedGpuTest(digest, preflight.system_id, preflight.port, manifest, lock)
     verify_model(model)
-    parent = Path(gettempdir()).resolve(strict=True)
-    stage = Path(mkdtemp(prefix=STAGING_PREFIX, dir=parent))
+    if monotonic() >= deadline:
+        raise TimeoutError("Stage 3E source verification deadline expired")
+    stage = Path(mkdtemp(prefix=STAGING_PREFIX, dir=root))
     adapter = None
     try:
         copy = stage / "bundle"
         shutil.copytree(model, copy, symlinks=True)
         verify_model(copy)
-        adapter = GpuTestContainerAdapter(REAL_CONTAINER_CANDIDATE, business_id, review, review_file, copy, observe)
+        if monotonic() >= deadline:
+            raise TimeoutError("Stage 3E staging deadline expired")
+        adapter = GpuTestContainerAdapter(REAL_CONTAINER_CANDIDATE, business_id, review, preflight, url, review_file,
+                                          root, copy, deadline, observe)
         yield adapter
     finally:
         if adapter is None or not adapter.pending:
-            if stage.parent != parent or stage.resolve(strict=True) != stage or not _regular(stage, directory=True):
+            if stage.parent != root or stage.resolve(strict=True) != stage or not _regular(stage, directory=True):
                 raise ValueError("Cannot verify the disposable model staging directory")
             shutil.rmtree(stage)

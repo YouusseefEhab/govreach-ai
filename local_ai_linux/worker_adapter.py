@@ -62,6 +62,7 @@ class WorkerContainerAdapter:
             raise LocalImageUncertain from error
 
     def generate(self, request, nonce, deadline, active, launching, cleanup):
+        deadline = min(deadline, getattr(self, "host_deadline", deadline))
         sent = Event()
         observe = self._observe
 

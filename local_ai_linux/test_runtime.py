@@ -7,15 +7,15 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Timer
+from threading import Event, Thread, Timer
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from audit_inventory import add_debian_inventory, allowed_path
 from bundle import CUDA, HERE, verify_model, verify_wheels
 from protocol import Failure, HEADER, MAX_SEED, METRICS, Op, ProtocolError, RGB_BYTES, Request, receive, send, visual_prompt
-from runtime import CheckerGate, Rejected as FrameRejected, checked_pixels, fake_generate, serve
+from runtime import FAKE_MODES, CheckerGate, Rejected as FrameRejected, checked_pixels, fake_generate, serve
 from stage_review_model import LEGACY_CACHE_NAME, ModelUnavailable, UntrustedModel, _cache_file, _snapshot
 from supervisor import Client, Docker, Rejected, RuntimeCanceled, SandboxError, UncertainStop, benchmark, gpu_hold, open_runtime
 
@@ -28,7 +28,85 @@ GPU_MODEL = os.environ.get("MARKETPILOT_LINUX_GPU_MODEL")
 GPU_APPROVAL = os.environ.get("MARKETPILOT_LINUX_GPU_APPROVAL")
 
 
+def _capture_prefix(stream, prefix):
+    while chunk := stream.read(4096):
+        prefix.extend(chunk[:max(0, 2049 - len(prefix))])
+
+
+class FakeTestDocker(Docker):
+    def _run(self, *arguments):
+        if arguments[0] != "create" or arguments[-1] not in FAKE_MODES:
+            return super()._run(*arguments)
+
+        # The first create can wake Docker Desktop from Resource Saver even
+        # after info and image inspect succeed. Give only fake tests that time.
+        timeout = 20 if os.name == "nt" else 8
+        stdout, stderr = bytearray(), bytearray()
+        timed_out = False
+        try:
+            with subprocess.Popen([*self.command, *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=self.environment) as process:
+                readers = [Thread(target=_capture_prefix, args=(stream, prefix), daemon=True)
+                           for stream, prefix in ((process.stdout, stdout), (process.stderr, stderr))]
+                for reader in readers:
+                    reader.start()
+                try:
+                    exit_code = process.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    process.kill()
+                    exit_code = process.wait(timeout=5)
+                for reader in readers:
+                    reader.join(timeout=1)
+                if any(reader.is_alive() for reader in readers):
+                    raise SandboxError("Docker fake create output did not close")
+        except (OSError, subprocess.TimeoutExpired):
+            raise SandboxError("Docker fake create could not start or confirm CLI exit") from None
+
+        if timed_out or exit_code != 0 or len(stdout) > 2048:
+            diagnostic = stderr[:2048].lower()
+            reason = next((label for marker, label in (
+                (b"context deadline exceeded", "daemon deadline"),
+                (b"cannot connect to the docker daemon", "daemon unavailable"),
+                (b"the system cannot find the file specified", "daemon endpoint or resource missing"),
+                (b"no such image", "image missing"),
+                (b"already in use", "resource conflict"),
+                (b"no space left on device", "disk full"),
+                (b"permission denied", "permission denied"),
+            ) if marker in diagnostic), "redacted" if diagnostic else "empty")
+            status = f"timed out after {timeout}s, CLI exit {exit_code}" if timed_out else f"exit {exit_code}"
+            raise SandboxError(f"Docker fake create failed ({status}, stdout={len(stdout)} captured bytes, "
+                               f"stderr={len(stderr)} captured bytes, diagnostic={reason})")
+        return bytes(stdout)
+
+
 class ContractTests(unittest.TestCase):
+    def test_fake_create_allows_windows_wake_time_without_replaying(self):
+        cli = object.__new__(FakeTestDocker)
+        cli.command, cli.environment = ["synthetic-docker"], {}
+        budget = 20 if os.name == "nt" else 8
+        process = SimpleNamespace(stdout=BytesIO(), stderr=BytesIO(), kill=Mock(),
+                                  wait=Mock(side_effect=[subprocess.TimeoutExpired("synthetic-docker", budget), 1]))
+        with patch("supervisor.subprocess.Popen") as launch:
+            launch.return_value.__enter__.return_value = process
+            with self.assertRaisesRegex(SandboxError, f"timed out after {budget}s, CLI exit 1"):
+                cli._run("create", "fake")
+        launch.assert_called_once()
+        process.kill.assert_called_once_with()
+        self.assertEqual([call.kwargs["timeout"] for call in process.wait.call_args_list], [budget, 5])
+
+    def test_fake_create_failure_caps_and_redacts_diagnostics(self):
+        cli = object.__new__(FakeTestDocker)
+        cli.command = [sys.executable, "-I", "-B", "-c", (
+            "import sys; sys.stdout.write('private-stdout' * 1000); "
+            "sys.stderr.write('Cannot connect to the Docker daemon: private-stderr' * 1000); sys.exit(7)"
+        )]
+        cli.environment = {name: value for name, value in os.environ.items() if name.upper() == "SYSTEMROOT"}
+        with self.assertRaisesRegex(SandboxError, r"exit 7, stdout=2049 captured bytes, stderr=2049 captured bytes, "
+                                    r"diagnostic=daemon unavailable") as failure:
+            cli._run("create", "fake")
+        self.assertNotIn("private-", str(failure.exception))
+
     def test_model_staging_distinguishes_missing_snapshot_from_invalid_artifact(self):
         manifest = {"repository": "official/model", "revision": "pinned"}
         with TemporaryDirectory() as directory:
@@ -302,7 +380,7 @@ class ContractTests(unittest.TestCase):
 class DockerRuntimeTests(unittest.TestCase):
     def setUp(self):
         config = self.enterContext(TemporaryDirectory(prefix="marketpilot-stage3b-test-docker-"))
-        self.docker = Docker(config)
+        self.docker = FakeTestDocker(config)
         self.created = []
         create = self.docker.create
 
