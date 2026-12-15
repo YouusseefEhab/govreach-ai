@@ -24,6 +24,7 @@ export function resolveCreativeVariants(
     const revision = planById.get(planId)?.revision
     return {
       ...variant,
+      simulated_image: variant.simulated_image ?? job?.simulated_image ?? false,
       plan_id: planId,
       plan_revision: validRevision(variant.plan_revision) ? variant.plan_revision : validRevision(revision) ? revision : null,
       mime_type: variant.mime_type ?? asset?.mime_type ?? null,

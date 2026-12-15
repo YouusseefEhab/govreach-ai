@@ -29,8 +29,11 @@ export function CreativePreview({ variant, preview, label, player, preload = 'me
         controls playsInline disablePictureInPicture disableRemotePlayback preload={preload} onLoadedMetadata={() => onPlayable?.(true)}
         onSeeked={(event) => onSeeked?.(event.currentTarget)}
         onError={() => { setFailed(true); onPlayable?.(false) }} width={variant.width} height={variant.height} />
-    : <img src={preview(variant.asset_id)} alt={label ?? t('creative.preview')} loading="lazy"
-        onError={() => setFailed(true)} width={variant.width} height={variant.height} />
+    : <>
+        {variant.simulated_image && <strong>{t('creative.simulated')}</strong>}
+        <img src={preview(variant.asset_id)} alt={label ?? t('creative.preview')} loading="lazy"
+          onError={() => setFailed(true)} width={variant.width} height={variant.height} />
+      </>
 }
 
 function useReviewFormatting() {

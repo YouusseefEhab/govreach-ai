@@ -146,6 +146,47 @@ and its quota charge. Check `held_local_images` during recovery. Resolve process
 state on the original host before any operator reconciliation. The schema is
 forward-only and stays in place during a Pillow rollback.
 
+### Stage 4A browser walkthrough
+
+To watch the simulation without changing a running demo, follow the
+[disposable PostgreSQL instructions](../../README.md#disposable-postgresql-and-browser-tests)
+from a fresh PowerShell test terminal with Chrome, OpenSSL and the project
+dependencies installed. Use the entire temporary container setup and cleanup
+block. Replace just its pytest command inside the backend directory with
+
+```powershell
+$env:MARKETPILOT_E2E_IMAGE_WALKTHROUGH = '1'
+try {
+    .\.venv\Scripts\python.exe -m pytest -q -s --postgres-integration tests/browser_e2e.py
+} finally {
+    Remove-Item Env:MARKETPILOT_E2E_IMAGE_WALKTHROUGH -ErrorAction SilentlyContinue
+}
+```
+
+Use only the new container's random loopback port. Never reuse an existing
+test database URL. The harness starts an ephemeral HTTPS site, creates
+synthetic users and campaigns, and steps the fake worker in the test schema.
+Three automated Chrome scenarios run in a visible window. CI ignores the
+walkthrough option. No separate demo server, credentials or GPU are needed.
+
+1. As an owner or editor in **Shared Bakery**, open a synthetic marketing
+   campaign, choose **Creative** and **Save creative plan**. Leave the
+   reference empty and use the image format. **Generate AI Image** appears
+   beside **Simulated AI image**. An uploaded bundled reference switches the
+   action to **Queue image** for Pillow. **Queue video** uses the separate
+   video workflow when enabled.
+2. Generate once. The jobs list shows progress. Cancel a queued job or
+   retry a failed or canceled job. Each retry uses quota. The first scenario
+   deliberately fails one fake render, then retries and checks the private
+   draft, owner rejection, viewer restrictions and cross-business denial.
+3. For Egyptian Arabic, save a new plan with suitable approved Arabic text
+   or enter both Arabic copy fields. Choose Arabic and generate. Check the
+   private preview and approve it as owner.
+4. In **Inspect version**, request changes with a reason, prepare a revision,
+   change the aspect ratio and generate again. Compare the new draft with
+   the still-approved original. The simulation label follows the saved job
+   even if the current server mode later changes.
+
 ## Advanced review
 
 Restart the backend after updating the checkout, even when Vite has already

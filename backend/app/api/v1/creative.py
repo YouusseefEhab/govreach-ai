@@ -89,12 +89,14 @@ class PlanRead(BaseModel):
     theme: Literal["blue", "amber"]
     arabic_copy_source: Literal["approved", "editor"] | None
     video_enabled: bool
+    simulated_image_enabled: bool
     english_video_copy_available: bool
     created_at: datetime
 
 
 class JobRead(BaseModel):
     id: UUID
+    simulated_image: bool
     plan_id: UUID
     locale: Literal["en", "ar-EG"]
     ratio: Literal["1:1", "9:16", "16:9"]
@@ -128,6 +130,7 @@ class ReviewRead(BaseModel):
 
 
 class VariantRead(ReviewRead):
+    simulated_image: bool
     locale: Literal["en", "ar-EG"]
     ratio: Literal["1:1", "9:16", "16:9"]
     plan_id: UUID
@@ -177,9 +180,14 @@ class ReviewEventRead(BaseModel):
     created_at: datetime
 
 
-def job_read(row):
+def job_read(db, row):
     keys = ("id", "plan_id", "locale", "ratio", "duration_seconds", "state", "error_code", "created_at", "finished_at")
-    return {key: row[key] for key in keys}
+    simulated = row.get("simulated_image")
+    if simulated is None:
+        simulated = db.scalar(select(creative_review.simulated_image()).select_from(jobs).where(
+            *creative.scoped(jobs, row["business_id"], row["campaign_id"]), jobs.c.id == row["id"],
+        ))
+    return {**{key: row[key] for key in keys}, "simulated_image": bool(simulated)}
 
 
 def plan_read(row):
@@ -188,6 +196,8 @@ def plan_read(row):
         "id": row["id"], "revision": row["revision"], "theme": snapshot["theme"], "created_at": row["created_at"],
         "arabic_copy_source": snapshot.get("arabic_copy_source") if arabic_copy_available(snapshot) else None,
         "video_enabled": settings.creative_video_enabled,
+        "simulated_image_enabled": (settings.creative_image_backend == "local_fake"
+                                    and row["business_id"] == settings.creative_local_image_business_id),
         "english_video_copy_available": "video_english_copy" in snapshot,
     }
 
@@ -209,7 +219,8 @@ def marketing(campaign):
 
 def page(db, table, tenant, campaign, limit, skip):
     marketing(campaign)
-    return db.execute(select(table).where(*creative.scoped(table, tenant.business_id, campaign.id))
+    statement = select(table, creative_review.simulated_image()) if table is jobs else select(table)
+    return db.execute(statement.where(*creative.scoped(table, tenant.business_id, campaign.id))
                       .order_by(table.c.created_at.desc(), table.c.id.desc()).offset(skip).limit(limit)).mappings()
 
 
@@ -228,19 +239,19 @@ def list_plans(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSessi
 @router.post(campaign_url + "/creative-jobs", status_code=202, response_model=JobRead)
 def create_job(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSession, data: ImageJobCreate, key: Idempotency):
     marketing(campaign)
-    return job_read(creative.admit(db, tenant, campaign, data, key))
+    return job_read(db, creative.admit(db, tenant, campaign, data, key))
 
 
 @router.get(campaign_url + "/creative-jobs", response_model=list[JobRead])
 def list_jobs(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSession, limit: Limit = 30,
               skip: Annotated[int, Query(ge=0, le=10000)] = 0):
-    return [job_read(row) for row in page(db, jobs, tenant, campaign, limit, skip)]
+    return [job_read(db, row) for row in page(db, jobs, tenant, campaign, limit, skip)]
 
 
 @router.get(campaign_url + "/creative-jobs/{job_id}", response_model=JobRead)
 def get_job(campaign: ReadableCampaign, tenant: ReadTenant, db: DatabaseSession, job_id: UUID):
     marketing(campaign)
-    return job_read(creative.row(db, jobs, tenant.business_id, campaign.id, job_id))
+    return job_read(db, creative.row(db, jobs, tenant.business_id, campaign.id, job_id))
 
 
 @router.post(campaign_url + "/creative-jobs/{job_id}/cancel", response_model=JobRead)
@@ -249,7 +260,7 @@ def cancel_job(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSess
     record = creative.row(db, jobs, tenant.business_id, campaign.id, job_id, lock=True)
     auth.recheck_locked_session(db, tenant.user_id, tenant.session_id)
     if record["state"] in creative.TERMINAL or record["cancel_at"] is not None:
-        return job_read(record)
+        return job_read(db, record)
     now = creative.clock(db)
     if record["state"] == "queued":
         creative.end(db, job_id, "canceled", now)
@@ -257,7 +268,7 @@ def cancel_job(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSess
     security_audit.append(db, "creative_job_canceled", actor=tenant.user_id, business=tenant.business_id)
     saved = creative.row(db, jobs, tenant.business_id, campaign.id, job_id)
     db.commit()
-    return job_read(saved)
+    return job_read(db, saved)
 
 
 @router.post(campaign_url + "/creative-jobs/{job_id}/retry", status_code=202, response_model=JobRead)
@@ -272,7 +283,7 @@ def retry_job(campaign: EditableCampaign, tenant: WriteTenant, db: DatabaseSessi
     ))
     data = ImageJobCreate(plan_id=previous["plan_id"], locale=previous["locale"], ratio=previous["ratio"],
                           input_asset_id=source, duration_seconds=previous["duration_seconds"], revision_request_id=request_id)
-    return job_read(creative.admit(db, tenant, campaign, data, key, retry_of=job_id))
+    return job_read(db, creative.admit(db, tenant, campaign, data, key, retry_of=job_id))
 
 
 @router.post(campaign_url + "/creative-uploads", status_code=201, response_model=AssetRead, openapi_extra={

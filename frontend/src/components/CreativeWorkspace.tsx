@@ -30,6 +30,11 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
     queryKey: [...query, 'variants'], queryFn: ({ signal }) => endpoints.variants(signal), enabled: plans.isSuccess,
     refetchInterval: refreshMedia,
   })
+  // The worker seals the private media and completes the job in the same transaction.
+  const completed = jobs.data?.find((job) => job.simulated_image && job.state === 'completed')?.id
+  useEffect(() => {
+    if (completed) void qc.invalidateQueries({ queryKey: ['creative', campaign.id, 'variants'] })
+  }, [campaign.id, completed, qc])
   const [theme, setTheme] = useState<CreativePlan['theme']>('blue')
   const [headline, setHeadline] = useState('')
   const [description, setDescription] = useState('')
@@ -116,6 +121,10 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
   const revisionNumber = new Intl.NumberFormat(lang === 'ar' ? 'ar-EG' : 'en')
   const inputs = assets.data?.filter((item) => renderVideo ? item.video_reference : item.kind === 'upload') ?? []
   const reference = inputs.some((item) => item.id === asset) ? asset : ''
+  const simulate = planDetails?.simulated_image_enabled && !renderVideo && !reference
+  const simulationPending = jobs.isPending || jobs.data?.some((job) =>
+    job.simulated_image && (job.state === 'queued' || job.state === 'running'))
+  const generating = !!(simulate && simulationPending)
   const ownerCopyEnabled = isOwner && videoEnabled && campaign.language !== 'arabic'
   const videoDuration = Number(duration)
   return (
@@ -191,9 +200,10 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
             <button type="button" className="btn btn-ghost btn-sm" disabled={pending}
               onClick={() => setRevision(null)}>{t('creative.clearRevision')}</button>
           </div>}
+          {!planDetails && <p className="muted">{t('creative.planFirst')}</p>}
           <form className="row" onSubmit={(event) => {
             event.preventDefault()
-            if (!planDetails || arabicMissing || englishVideoMissing) return
+            if (!planDetails || arabicMissing || englishVideoMissing || generating) return
             if (renderVideo && (!Number.isInteger(videoDuration) || videoDuration < 6 || videoDuration > 15)) return
             const data: CreativeJobInput = {
               plan_id: planDetails.id, locale, ratio, ...(reference && { input_asset_id: reference }),
@@ -228,11 +238,14 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
               <option value="">{t('creative.noReference')}</option>
               {inputs.map((item, index) => <option key={item.id} value={item.id}>{index + 1} · {item.width} × {item.height}</option>)}
             </select></label>
-            <button type="submit" className="btn btn-gold" disabled={!planDetails || arabicMissing || englishVideoMissing || pending
+            {simulate && <strong>{t('creative.simulated')}</strong>}
+            <button type="submit" className="btn btn-gold" disabled={!planDetails || arabicMissing || englishVideoMissing || pending || generating
               || (!!revision && video && !videoEnabled)}
-              aria-describedby={arabicMissing && planDetails ? 'creative-arabic-missing' : englishVideoMissing ? 'creative-english-missing' : undefined}
-            >{t(renderVideo ? 'creative.queueVideo' : 'creative.queue')}</button>
+              aria-describedby={arabicMissing && planDetails ? 'creative-arabic-missing' : englishVideoMissing ? 'creative-english-missing'
+                : simulate ? 'creative-simulation-help' : undefined}
+            >{t(renderVideo ? 'creative.queueVideo' : simulate ? 'creative.generateAI' : 'creative.queue')}</button>
           </form>
+          {simulate && <p id="creative-simulation-help" className="muted">{t('creative.simulationHelp')}</p>}
           {renderVideo && <p className="muted">{t(reference ? 'creative.referenceVideoHelp' : 'creative.storyboardHelp')}</p>}
           {isOwner && mediaById.get(reference)?.kind === 'upload' && (
             <button type="button" className="btn btn-ghost btn-sm" disabled={pending} onClick={() => {
@@ -257,6 +270,7 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
         <h3>{t('creative.jobs')}</h3>
         <ul className="stack" aria-live="polite">
           {jobs.data?.map((job) => <li key={job.id} className="row">
+            {job.simulated_image && <strong>{t('creative.simulated')}</strong>}
             <span>{t(`creative.${job.state}`)} · <bdi>{job.locale} / {job.ratio}</bdi>
               {job.duration_seconds != null && <> · {t('creative.videoDuration').replace('{seconds}', String(job.duration_seconds))}</>}
             </span>
@@ -264,8 +278,11 @@ export default function CreativeWorkspace({ campaign }: { campaign: Campaign }) 
               <button type="button" className="btn btn-ghost btn-sm" disabled={pending} onClick={() => void action((signal) => endpoints.cancel(job.id, signal))}>{t('creative.cancel')}</button>
             )}
             {job.error_code === 'arabic_copy_required' && <span>{t('creative.arabicMissing')}</span>}
+            {canEdit && job.simulated_image && job.state === 'failed' && job.error_code !== 'arabic_copy_required' &&
+              <span>{t('creative.simulationFailed')}</span>}
             {canEdit && job.error_code !== 'arabic_copy_required' && ['failed', 'canceled'].includes(job.state) && (
-              <button type="button" className="btn btn-ghost btn-sm" disabled={pending} onClick={() => queueOrRetry(job.id, (key, signal) => endpoints.retry(job.id, key, signal))}>{t('creative.retry')}</button>
+              <button type="button" className="btn btn-ghost btn-sm" disabled={pending || (job.simulated_image && simulationPending)}
+                onClick={() => queueOrRetry(job.id, (key, signal) => endpoints.retry(job.id, key, signal))}>{t('creative.retry')}</button>
             )}
           </li>)}
         </ul>

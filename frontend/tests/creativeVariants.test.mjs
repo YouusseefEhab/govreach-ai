@@ -15,6 +15,16 @@ const job = { id: 'job', plan_id: 'plan', duration_seconds: 10 }
 const plan = { id: 'plan', revision: 3 }
 const asset = { id: 'asset', mime_type: 'video/mp4', width: 396, height: 704, duration_ms: 10000 }
 
+test('simulation labels follow the saved variant or its scoped job, never current plan settings', () => {
+  const resolve = (item, jobs) => variants.resolveCreativeVariants([item], new Map(), jobs,
+    [{ ...plan, simulated_image_enabled: true }])[0].simulated_image
+  const simulated = { ...job, duration_seconds: null, simulated_image: true }
+  assert.equal(resolve(legacy, [job]), false)
+  assert.equal(resolve(legacy, [simulated]), true)
+  assert.equal(resolve({ ...legacy, simulated_image: false }, [simulated]), false)
+  assert.equal(resolve({ ...legacy, simulated_image: true }, []), true)
+})
+
 test('legacy listings recover trusted media type and plan revision from independent scoped responses', () => {
   const [card] = variants.resolveCreativeVariants([legacy], new Map([['asset', asset]]), [job], [plan])
   assert.equal(card.media_available, true)

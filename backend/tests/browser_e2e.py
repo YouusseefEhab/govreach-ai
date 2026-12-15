@@ -31,7 +31,7 @@ from app.core.database import get_db
 from app.core.config import settings
 from app.core.mail_crypto import MailKeys
 from app.core.security import hash_password
-from app.creative_local_image import profile_digest
+from app.creative_local_image import LocalImageFailed, profile_digest
 from app.creative_storage import LocalAssetStore
 from app.main import app
 from app.models import AuthSession, Business, Campaign, Membership, User
@@ -242,7 +242,13 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
                     if path == "/__e2e/creative/step" and req.method == "POST":
                         with engine.connect() as checked:
                             require_test_connection(checked, schema)
-                        payload = {"processed": process_creative(engine, creative_store)}
+                        with monkeypatch.context() as step:
+                            if req.query_params.get("simulate") == "image-failure":
+                                def fail_background(*_):
+                                    raise LocalImageFailed()
+
+                                step.setattr(creative, "render_fake", fail_background)
+                            payload = {"processed": process_creative(engine, creative_store)}
                     if path == "/__e2e/creative/local-image":
                         with engine.connect() as checked:
                             require_test_connection(checked, schema)

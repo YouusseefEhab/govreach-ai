@@ -878,10 +878,14 @@ assert not process_one(engine, LocalAssetStore(Path(os.environ['MP_STAGE3D_WORKE
 def test_local_profile_bound_to_replay_retry_and_review(client, test_engine, store, local_profile, monkeypatch):
     path, options = create_plan(client)
     key = uuid4()
+    assert client.get(path + "-plans").json()[0]["simulated_image_enabled"] is True
+    assert queue(client, path, {**options, "simulated_image": False}).status_code == 422
     assert queue(client, path, {**options, "provider": "pillow", "seed": 42, "prompt": "test"}).status_code == 422
     first = queue(client, path, options, key).json()
+    assert first["simulated_image"] is True and local_profile not in str(first)
     monkeypatch.setattr(settings, "creative_image_backend", "pillow")
-    assert queue(client, path, options, key).json()["id"] == first["id"]
+    assert client.get(path + "-plans").json()[0]["simulated_image_enabled"] is False
+    assert queue(client, path, options, key).json() == first
     assert not creative.process_one(test_engine, store)
     job_path = f"{path}-jobs/{first['id']}"
     assert client.post(job_path + "/cancel").json()["state"] == "canceled"
@@ -894,6 +898,7 @@ def test_local_profile_bound_to_replay_retry_and_review(client, test_engine, sto
     monkeypatch.setattr(settings, "creative_local_image_profile", local_profile)
     retried = client.post(job_path + "/retry", headers=retry_key)
     assert retried.status_code == 202, retried.text
+    assert retried.json()["simulated_image"] is True
     assert client.post(job_path + "/retry", headers=retry_key).json()["id"] == retried.json()["id"]
     assert creative.process_one(test_engine, store, render=lambda *_: pytest.fail("Pillow fallback"))
     with test_engine.connect() as connection:
@@ -901,7 +906,12 @@ def test_local_profile_bound_to_replay_retry_and_review(client, test_engine, sto
         assert connection.scalar(select(reservations.c.released_at).where(
             reservations.c.job_id == UUID(retried.json()["id"]),
         )) is not None
+    monkeypatch.setattr(settings, "creative_image_backend", "pillow")
+    assert client.get(job_path).json()["simulated_image"] is True
+    assert [job["simulated_image"] for job in client.get(path + "-jobs").json()] == [True, True]
     [draft] = client.get(path + "-variants").json()
+    assert draft["simulated_image"] is True and local_profile not in str(draft)
+    assert client.get(path + f"-variants/{draft['id']}").json()["simulated_image"] is True
     assert draft["review_status"] == "draft"
     media = f"/api/v1/businesses/{client.headers['X-Business-ID']}/creative-assets/{draft['asset_id']}/media"
     assert client.get(media).headers["content-type"] == "image/png"
@@ -923,6 +933,7 @@ def test_pillow_binding_survives_opt_in_and_fixture_jobs_remain_pillow(client, t
     fixture = client.post(path + "-uploads", content=(FIXTURES / "demo.png").read_bytes(), headers={"Content-Type": "image/png"})
     assert fixture.status_code == 201
     assert queue(client, path, {**options, "input_asset_id": fixture.json()["id"]}).status_code == 202
+    assert [job["simulated_image"] for job in client.get(path + "-jobs").json()] == [False] * 3
     with test_engine.connect() as connection:
         assert connection.scalars(select(reservations.c.local_image_profile_digest)).all() == [None] * 3
 

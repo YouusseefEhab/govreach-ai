@@ -152,6 +152,7 @@ export interface CreativePlan {
   theme: CreativePlanInput['theme']
   arabic_copy_source: 'approved' | 'editor' | null
   video_enabled: boolean
+  simulated_image_enabled?: boolean
   english_video_copy_available: boolean
 }
 export interface CreativeJobInput {
@@ -164,6 +165,7 @@ export interface CreativeJobInput {
 }
 export interface CreativeJob extends Omit<CreativeJobInput, 'input_asset_id' | 'duration_seconds'> {
   id: string
+  simulated_image?: boolean
   state: CreativeState
   error_code: string | null
   duration_seconds: number | null
@@ -180,6 +182,7 @@ export interface CreativeAsset {
 }
 export interface CreativeVariant {
   id: string
+  simulated_image?: boolean
   job_id: string
   asset_id: string
   review_status: CreativeDecision | 'draft'

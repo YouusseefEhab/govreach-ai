@@ -3,12 +3,21 @@
 from fastapi import HTTPException
 from sqlalchemy import and_, select
 
-from app.models.creative import assets, job_inputs, jobs, objects, plans, reviews, revision_links, variants
+from app.creative_local_image import profile_digest
+from app.models.creative import assets, job_inputs, jobs, objects, plans, reservations, reviews, revision_links, variants
 from app.services.creative import scoped
 
 
 def same_scope(left, right):
     return and_(left.c.business_id == right.c.business_id, left.c.campaign_id == right.c.campaign_id)
+
+
+def simulated_image():
+    # Historical provenance comes from the frozen admission, never today's demo settings.
+    return select(reservations.c.id).where(
+        reservations.c.job_id == jobs.c.id, same_scope(reservations, jobs),
+        reservations.c.local_image_profile_digest == profile_digest(),
+    ).exists().label("simulated_image")
 
 
 def catalog(business_id, campaign_id):
@@ -19,7 +28,7 @@ def catalog(business_id, campaign_id):
             assets.c.mime_type, assets.c.duration_ms, assets.c.width, assets.c.height,
             ((assets.c.deleted_at.is_(None)) & (objects.c.state == "sealed")).label("media_available"),
             objects.c.digest, revision_links.c.review_id.label("revision_request_id"),
-            reviews.c.variant_id.label("source_variant_id"),
+            reviews.c.variant_id.label("source_variant_id"), simulated_image(),
         )
         .join(jobs, and_(variants.c.job_id == jobs.c.id, same_scope(variants, jobs)))
         .join(plans, and_(jobs.c.plan_id == plans.c.id, same_scope(jobs, plans)))
@@ -34,7 +43,7 @@ def catalog(business_id, campaign_id):
 SUMMARY_FIELDS = (
     "id", "job_id", "asset_id", "review_status", "review_version", "created_at", "locale", "ratio", "plan_id",
     "plan_revision", "duration_seconds", "duration_ms", "mime_type", "width", "height", "media_available",
-    "revision_request_id", "source_variant_id",
+    "revision_request_id", "source_variant_id", "simulated_image",
 )
 
 

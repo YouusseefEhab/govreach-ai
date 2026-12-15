@@ -297,7 +297,84 @@ test('creative fixture, worker-rendered Arabic draft, and owner review stay priv
   }
 })
 
-test('Arabic image queues only when the selected plan has Arabic copy', async ({ page }) => {
+test('simulated AI image stays private through cancellation, failure, retry and review', { tag: '@image-demo' }, async ({ page, request }) => {
+  await signIn(page, 'creative-owner')
+  await selectBusiness(page)
+  await createCampaign(page, 'Synthetic image simulation')
+  const path = new URL(page.url()).pathname
+  const jobs = campaignPath(page) + '/creative-jobs'
+  await button(page, 'Creative').click()
+  await button(page, 'Save creative plan').click()
+  const generateImage = button(page, 'Generate AI Image')
+  await expect(generateImage).toBeEnabled()
+  await expect(generateImage).toHaveAccessibleDescription(/without running Stable Diffusion/)
+  const submissions = []
+  page.on('request', (req) => {
+    if (req.method() === 'POST' && new URL(req.url()).pathname === jobs) submissions.push(req.postDataJSON())
+  })
+  const [queued] = await Promise.all([
+    responseFor(page, 'POST', jobs),
+    generateImage.evaluate((element) => { element.form.requestSubmit(); element.form.requestSubmit() }),
+  ])
+  expect(queued.status()).toBe(202)
+  const job = await queued.json()
+  expect(job).toMatchObject({ state: 'queued', simulated_image: true })
+  const rows = page.locator('.creative li').filter({ hasText: 'Simulated AI image' })
+  await expect(rows).toHaveCount(1)
+  await expect(generateImage).toBeDisabled()
+  expect(submissions).toEqual([{ plan_id: job.plan_id, locale: 'en', ratio: '1:1' }])
+  await button(rows, 'Cancel').click()
+  await expect(rows).toContainText('Canceled')
+  const retry = async (row) => {
+    const [response] = await Promise.all([responseFor(page, 'POST', /\/creative-jobs\/[^/]+\/retry$/), button(row, 'Retry').click()])
+    expect(response.status()).toBe(202)
+    expect(await response.json()).toMatchObject({ simulated_image: true, state: 'queued' })
+    await expect(rows.first()).toContainText('Queued')
+  }
+  const step = async (suffix = '') => {
+    const response = await request.post('/__e2e/creative/step' + suffix, { headers: { 'X-MarketPilot-E2E': token } })
+    expect(await response.json()).toEqual({ processed: true })
+  }
+  await retry(rows)
+  await step('?simulate=image-failure')
+  await expect(rows.first()).toContainText('The simulation failed. No draft was saved.')
+  const card = page.locator('.creative__variant')
+  await expect(card).toHaveCount(0)
+  await retry(rows.first())
+  await step()
+  await expect(rows.first()).toContainText('Completed')
+  await expect(card).toContainText('Simulated AI image')
+  await expect(card).toContainText('Draft')
+  const preview = card.getByRole('img')
+  await expect.poll(() => preview.evaluate((image) => image.naturalWidth)).toBeGreaterThan(0)
+  const media = await preview.getAttribute('src')
+  expect(media).toMatch(/^\/api\/v1\/businesses\/[^/]+\/creative-assets\/[^/]+\/media$/)
+  expect((await request.get(media)).status()).toBe(401)
+  await button(card, 'Reject').click()
+  await expect(card).toContainText('Rejected')
+  await signOut(page)
+  await signIn(page, 'viewer')
+  await page.goto(path)
+  await button(page, 'Creative').click()
+  await expect(card).toContainText('Simulated AI image')
+  await expect(card).toContainText('Rejected')
+  for (const control of ['Generate AI Image', 'Approve', 'Reject', 'Retry']) await expect(button(page, control)).toHaveCount(0)
+  const denied = await page.request.post(jobs, {
+    headers: { ...await tenantHeaders(page), 'Idempotency-Key': crypto.randomUUID() }, data: submissions[0],
+  })
+  expect(denied.status()).toBe(403)
+  await signOut(page)
+  await signIn(page, 'other')
+  expect((await page.request.get(media)).status()).toBe(404)
+  await selectBusiness(page, 'Private Workshop')
+  await createCampaign(page, 'Synthetic template only')
+  await button(page, 'Creative').click()
+  await button(page, 'Save creative plan').click()
+  await expect(button(page, 'Queue image')).toBeEnabled()
+  await expect(generateImage).toHaveCount(0)
+})
+
+test('Arabic image queues only when the selected plan has Arabic copy', { tag: '@image-demo' }, async ({ page }) => {
   await signIn(page, 'creative-owner')
   await selectBusiness(page)
   await createCampaign(page, 'Synthetic approved Arabic copy')
@@ -313,10 +390,10 @@ test('Arabic image queues only when the selected plan has Arabic copy', async ({
   const original = await savePlan()
   expect(original.arabic_copy_source).toBeNull()
   await page.getByLabel('Language', { exact: true }).selectOption('ar-EG')
-  await expect(button(page, 'Queue image')).toBeDisabled()
+  await expect(button(page, 'Generate AI Image')).toBeDisabled()
   await expect(page.getByText('Save a new plan with an Arabic headline and description', { exact: false })).toBeVisible()
   await page.getByLabel('Language', { exact: true }).selectOption('en')
-  await expect(button(page, 'Queue image')).toBeEnabled()
+  await expect(button(page, 'Generate AI Image')).toBeEnabled()
 
   const generation = await page.request.post(campaign + '/generate-text', { headers, data: {} })
   expect(generation.status()).toBe(201)
@@ -327,8 +404,9 @@ test('Arabic image queues only when the selected plan has Arabic copy', async ({
   expect(localized.arabic_copy_source).toBe('approved')
   await page.getByLabel('Language', { exact: true }).selectOption('ar-EG')
   await expect(page.getByText('This plan uses owner-approved Arabic campaign text.')).toBeVisible()
-  await expect(button(page, 'Queue image')).toBeEnabled()
-  const [queued] = await Promise.all([responseFor(page, 'POST', campaign + '/creative-jobs'), button(page, 'Queue image').click()])
+  await button(page, 'ع').click()
+  await expect(page.locator('html')).toHaveAttribute('dir', 'rtl')
+  const [queued] = await Promise.all([responseFor(page, 'POST', campaign + '/creative-jobs'), button(page, 'إنشاء صورة بالذكاء الاصطناعي').click()])
   expect(queued.status()).toBe(202)
   const { id } = await queued.json()
   const diagnostics = { 'X-MarketPilot-E2E': token }
@@ -340,10 +418,12 @@ test('Arabic image queues only when the selected plan has Arabic copy', async ({
   const preview = card.getByRole('img')
   await expect(preview).toBeVisible()
   await expect.poll(() => preview.evaluate((element) => element.naturalWidth)).toBeGreaterThan(0)
+  await expect(card).toContainText('صورة بمحاكاة الذكاء الاصطناعي')
+  await button(page, 'EN').click()
   await card.getByRole('button', { name: 'Approve', exact: true }).click()
   await expect(card.getByText(/^Approved\s*·/)).toBeVisible()
   await page.getByLabel('Plan revision').selectOption(original.id)
-  await expect(button(page, 'Queue image')).toBeDisabled()
+  await expect(button(page, 'Generate AI Image')).toBeDisabled()
 })
 
 async function useLegacyCreativeList(page) {
@@ -440,7 +520,7 @@ test('Arabic synthetic video plays and seeks over private HTTPS ranges', async (
   await expect(preview).toHaveCount(0)
 })
 
-test('owner keeps an approved version while requesting, rendering and comparing a revision', async ({ page, request }) => {
+test('owner keeps an approved version while requesting, rendering and comparing a revision', { tag: '@image-demo' }, async ({ page, request }) => {
   await signIn(page, 'creative-owner')
   await selectBusiness(page)
   await createCampaign(page, 'Synthetic creative revision history')
@@ -479,7 +559,7 @@ test('owner keeps an approved version while requesting, rendering and comparing 
   await expect(page.getByLabel('Plan revision')).toBeFocused()
   await page.getByLabel('Aspect ratio').selectOption('16:9')
   const [revision] = await Promise.all([
-    responseFor(page, 'POST', campaign + '/creative-jobs'), button(page, 'Queue image').click(),
+    responseFor(page, 'POST', campaign + '/creative-jobs'), button(page, 'Generate AI Image').click(),
   ])
   expect(revision.status()).toBe(202)
   expect(revision.request().postDataJSON().revision_request_id).toMatch(/^[0-9a-f-]{36}$/)
@@ -494,6 +574,7 @@ test('owner keeps an approved version while requesting, rendering and comparing 
   await compare.getByRole('combobox', { name: 'Version B', exact: true }).selectOption(revised.id)
   await expect(compare.getByRole('img', { name: 'Version A' })).toBeVisible()
   await expect(compare.getByRole('img', { name: 'Version B' })).toBeVisible()
+  await expect(compare.getByText('Simulated AI image', { exact: true })).toHaveCount(2)
   await expect(compare.getByText('Rendered files differ')).toBeVisible()
   await expect(compare.getByRole('combobox', { name: 'Version A', exact: true }).locator('option:checked')).toHaveText(/Plan revision 1/)
   await expect(compare).not.toContainText('NaN')
@@ -503,7 +584,7 @@ test('owner keeps an approved version while requesting, rendering and comparing 
   await expect(page.getByRole('region', { name: 'Compare versions' })).toHaveCount(0)
   await page.route(/\/creative-jobs$/, (route) => route.request().method() === 'POST'
     ? route.fulfill({ status: 429, json: { detail: 'Daily creative quota reached' } }) : route.fallback())
-  await button(page, 'Queue image').click()
+  await button(page, 'Generate AI Image').click()
   await expect(page.getByRole('alert')).toHaveText('The creative quota or storage limit has been reached.')
 })
 
