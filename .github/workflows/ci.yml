@@ -69,7 +69,11 @@ jobs:
           npm ci
           npx --no-install playwright install --with-deps chromium
       - name: Preload pinned synthetic video sandbox
-        run: docker pull docker.io/jrottenberg/ffmpeg@sha256:591aa91d5ca6724a79e2d5d0f99f411b32a5a394afe3ff328ce9785428c1519a
+        run: docker pull --platform linux/amd64 docker.io/jrottenberg/ffmpeg@sha256:591aa91d5ca6724a79e2d5d0f99f411b32a5a394afe3ff328ce9785428c1519a
+      - name: Verify pinned FFmpeg sandbox and reproducible renders
+        env:
+          MARKETPILOT_TEST_VIDEO: "1"
+        run: python -m pytest -q tests/test_creative_video.py
       - name: Verify PostgreSQL and the HTTPS browser and development proxy
         env:
           DATABASE_URL: postgresql+psycopg://marketpilot_test:test_only_password@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/marketpilot_integration_test
@@ -97,7 +101,7 @@ jobs:
           python -m pytest -q -s --postgres-integration \
             tests/test_auth.py tests/test_tenant_migration.py tests/test_tenant_authorization.py \
             tests/test_marketing_integration.py tests/test_account_lifecycle.py tests/test_generation_quota.py \
-            tests/test_mail_outbox.py tests/test_pilot_recovery.py tests/test_pilot_observability.py tests/test_creative.py tests/test_creative_video.py \
+            tests/test_mail_outbox.py tests/test_pilot_recovery.py tests/test_pilot_observability.py tests/test_creative.py \
             tests/browser_e2e.py tests/dev_setup_smoke.py
 
   frontend:

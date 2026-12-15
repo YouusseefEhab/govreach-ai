@@ -1,6 +1,8 @@
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
+import subprocess
 from uuid import uuid4
 
 import pytest
@@ -52,6 +54,52 @@ def test_probe_rejects_unexpected_mp4_structure(defect):
         probe["streams"][0]["nb_read_frames"] = "89"
     with pytest.raises(InvalidVideo):
         video_metadata(probe, movie, "9:16", 6)
+
+
+@pytest.mark.parametrize(("detail", "reason"), [
+    (b"permission denied", "permission denied"),
+    (b"failed to connect to the docker API", "daemon unavailable"),
+    (b"x" * 2048 + b"permission denied", "CLI failure"),
+])
+def test_preflight_cli_failure_is_redacted(monkeypatch, detail, reason):
+    def deny(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, "docker", stderr=detail + b": private diagnostic")
+
+    monkeypatch.setattr(subprocess, "run", deny)
+    with pytest.raises(InvalidVideo) as failure:
+        DockerSandbox().verify()
+    assert str(failure.value) == f"Docker info: {reason} (exit 1)"
+
+
+@pytest.mark.parametrize(("override", "reason"), [
+    ({"MemoryLimit": False}, "Docker requires MemoryLimit"),
+    ({"SwapLimit": False}, "Docker requires SwapLimit"),
+    ({"CpuCfsQuota": False}, "Docker requires CpuCfsQuota"),
+    ({"PidsLimit": False}, "Docker requires PidsLimit"),
+    ({"SecurityOptions": []}, "Docker requires seccomp"),
+    ({}, "FFmpeg image digest mismatch"),
+])
+def test_preflight_rejects_unsafe_daemon_or_image(monkeypatch, override, reason):
+    sandbox = DockerSandbox()
+    info = {"OSType": "linux", "MemoryLimit": True, "SwapLimit": True, "CpuCfsQuota": True,
+            "PidsLimit": True, "SecurityOptions": ["name=seccomp,profile=builtin"]}
+    info.update(override)
+    image = {"Os": "linux", "Architecture": "amd64", "RepoDigests": ["unexpected"]}
+    replies = iter([json.dumps(info), json.dumps([image])])
+    monkeypatch.setattr(sandbox, "_docker", lambda *args: next(replies))
+    with pytest.raises(InvalidVideo) as failure:
+        sandbox.verify()
+    assert str(failure.value) == reason
+
+
+@pytest.mark.skipif(os.environ.get("MARKETPILOT_TEST_VIDEO") != "1", reason="requires the preloaded sandbox")
+@pytest.mark.parametrize("tool", ["ffmpeg", "ffprobe"])
+def test_pinned_video_tools(tool):
+    sandbox = DockerSandbox()
+    sandbox.verify()
+    output = sandbox.run(f"/usr/local/bin/{tool}", ("-version",), b"", cap=16384, seconds=3, job_id=uuid4())
+    if output.split()[:3] != [tool.encode("ascii"), b"version", b"8.1.3"]:
+        pytest.fail(f"Pinned {tool} version mismatch")
 
 
 @pytest.mark.skipif(os.environ.get("MARKETPILOT_TEST_VIDEO") != "1", reason="requires the preloaded sandbox")

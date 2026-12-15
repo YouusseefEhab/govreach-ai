@@ -83,23 +83,54 @@ class DockerSandbox:
         self.environment = {name: os.environ[name] for name in ("SYSTEMROOT", "WINDIR", "PATH") if name in os.environ}
 
     def _docker(self, *args):
-        return subprocess.run([*self.command, *args], stdin=subprocess.DEVNULL, capture_output=True,
-                              env=self.environment, timeout=4, check=True).stdout
+        # Report only fixed operation names and classifications. CLI output can
+        # include host paths and details about other containers.
+        operation = "image inspect" if args[:2] == ("image", "inspect") else args[0]
+        try:
+            return subprocess.run([*self.command, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                                  env=self.environment, timeout=4, check=True).stdout
+        except subprocess.TimeoutExpired:
+            raise InvalidVideo(f"Docker {operation} timed out after 4s") from None
+        except FileNotFoundError:
+            raise InvalidVideo("Docker CLI missing") from None
+        except PermissionError:
+            raise InvalidVideo("Docker CLI permission denied") from None
+        except subprocess.CalledProcessError as error:
+            prefix = (error.stderr or b"")[:2048].lower()
+            reason = next((label for marker, label in (
+                (b"permission denied", "permission denied"), (b"access is denied", "permission denied"),
+                (b"no such image", "pinned image missing"), (b"cannot connect", "daemon unavailable"),
+                (b"failed to connect", "daemon unavailable"), (b"connection refused", "daemon unavailable"),
+                (b"unknown flag", "unsupported flag"), (b"mount", "mount error"),
+            ) if marker in prefix), "CLI failure")
+            raise InvalidVideo(f"Docker {operation}: {reason} (exit {error.returncode})") from None
 
     def verify(self):
         try:
             support = json.loads(self._docker(
                 "info", "--format", "{{json .}}",
             ))
-            if (support["OSType"] != "linux" or not all(support[key] for key in (
-                "MemoryLimit", "SwapLimit", "CpuCfsQuota", "PidsLimit",
-            )) or not any("name=seccomp" in item for item in support["SecurityOptions"])):
-                raise InvalidVideo
+            if support["OSType"] != "linux":
+                raise InvalidVideo("Docker requires a Linux daemon")
+            for key in ("MemoryLimit", "SwapLimit", "CpuCfsQuota", "PidsLimit"):
+                if support.get(key) is not True:
+                    raise InvalidVideo(f"Docker requires {key}")
+            if not any("name=seccomp" in item for item in support["SecurityOptions"]):
+                raise InvalidVideo("Docker requires seccomp")
+        except InvalidVideo:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            raise InvalidVideo("Docker daemon metadata unavailable or malformed") from None
+        try:
             image = json.loads(self._docker("image", "inspect", IMAGE))[0]
-            if not any(digest.endswith(IMAGE.split("@")[1]) for digest in image["RepoDigests"] or ()):
-                raise InvalidVideo
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
-            raise InvalidVideo("Pinned video sandbox is unavailable") from None
+            if (image["Os"], image["Architecture"]) != ("linux", "amd64"):
+                raise InvalidVideo("FFmpeg image requires linux/amd64")
+            if not any(digest.endswith("@" + IMAGE.split("@")[1]) for digest in image["RepoDigests"] or ()):
+                raise InvalidVideo("FFmpeg image digest mismatch")
+        except InvalidVideo:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+            raise InvalidVideo("FFmpeg image metadata unavailable or malformed") from None
 
     def run(self, program, arguments, data, *, cap, seconds, job_id):
         # Fixed entry point and streams. The sandbox has no writable mount or daemon socket.
@@ -110,15 +141,17 @@ class DockerSandbox:
                          IMAGE, "--signal=KILL", str(seconds), program, *arguments)
             spec = json.loads(self._docker("inspect", name))[0]
             if not _validated_configuration(spec):
-                raise InvalidVideo
+                raise InvalidVideo("Video container isolation settings mismatch")
             started = True
             return self._exchange(name, data, cap, seconds + 3)
+        except InvalidVideo:
+            raise
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError, Empty):
             raise InvalidVideo("Video sandbox rejected the operation") from None
         finally:
             try:
                 self._docker("rm", "-f", name)
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError, InvalidVideo):
                 if started:
                     raise VideoExecutionUncertain from None
 
@@ -146,8 +179,15 @@ class DockerSandbox:
             Thread(target=drain, daemon=True).start()
             try:
                 output = result.get(timeout=timeout)
-                if not 0 < len(output) <= cap or process.wait(timeout=max(.01, deadline - monotonic())):
-                    raise InvalidVideo
+                if len(output) > cap:
+                    raise InvalidVideo("Video sandbox output exceeded its limit")
+                status = process.wait(timeout=max(.01, deadline - monotonic()))
+                if status == 127:
+                    raise InvalidVideo("Video sandbox executable missing (exit 127)")
+                if status == 126:
+                    raise InvalidVideo("Video sandbox executable inaccessible (exit 126)")
+                if status or not output:
+                    raise InvalidVideo(f"Video sandbox produced no usable output (exit {status})")
                 return output
             finally:
                 if process.poll() is None:
