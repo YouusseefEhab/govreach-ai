@@ -3,6 +3,7 @@
 from fastapi import HTTPException
 from sqlalchemy import and_, select
 
+from app.core.config import settings
 from app.creative_local_image import profile_digest
 from app.models.creative import assets, job_inputs, jobs, objects, plans, reservations, reviews, revision_links, variants
 from app.services.creative import scoped
@@ -12,11 +13,17 @@ def same_scope(left, right):
     return and_(left.c.business_id == right.c.business_id, left.c.campaign_id == right.c.campaign_id)
 
 
+def simulation_profile():
+    """Business eligible for new simulations and the digest identifying saved simulations."""
+    business = settings.creative_local_image_business_id if settings.creative_image_backend == "local_fake" else None
+    return business, profile_digest()
+
+
 def simulated_image():
     # Historical provenance comes from the frozen admission, never today's demo settings.
     return select(reservations.c.id).where(
         reservations.c.job_id == jobs.c.id, same_scope(reservations, jobs),
-        reservations.c.local_image_profile_digest == profile_digest(),
+        reservations.c.local_image_profile_digest == simulation_profile()[1],
     ).exists().label("simulated_image")
 
 

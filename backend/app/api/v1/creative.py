@@ -196,8 +196,7 @@ def plan_read(row):
         "id": row["id"], "revision": row["revision"], "theme": snapshot["theme"], "created_at": row["created_at"],
         "arabic_copy_source": snapshot.get("arabic_copy_source") if arabic_copy_available(snapshot) else None,
         "video_enabled": settings.creative_video_enabled,
-        "simulated_image_enabled": (settings.creative_image_backend == "local_fake"
-                                    and row["business_id"] == settings.creative_local_image_business_id),
+        "simulated_image_enabled": row["business_id"] == creative_review.simulation_profile()[0],
         "english_video_copy_available": "video_english_copy" in snapshot,
     }
 

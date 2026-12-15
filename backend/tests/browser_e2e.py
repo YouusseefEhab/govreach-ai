@@ -6,7 +6,7 @@ import re
 import shutil
 import socket
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from secrets import compare_digest, token_hex
@@ -16,6 +16,7 @@ from uuid import UUID
 import pytest
 import uvicorn
 from alembic import command
+from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import delete, select, update
@@ -129,14 +130,33 @@ def make_test_certificate(tmp_path):
     return cert, key
 
 
-def test_browser_workflows(request, provider, monkeypatch, tmp_path):
+@pytest.fixture
+def browser_database(request, monkeypatch, tmp_path):
+    if "MARKETPILOT_STAGE4B_FAKE_IMAGE" in os.environ:
+        if (os.environ.get(TEST_URL_ENV) or request.config.getoption("--postgres-integration")
+                or any(key.startswith("MARKETPILOT_STAGE3E_") for key in os.environ)):
+            pytest.fail("Container walkthrough requires a fresh environment without database or GPU settings")
+        monkeypatch.syspath_prepend(str(FRONTEND.parent))
+        from browser_container import TemporaryCluster
+
+        directory = tmp_path / "docker"
+        directory.mkdir()
+        cluster = TemporaryCluster(directory, os.environ["MARKETPILOT_STAGE4B_FAKE_IMAGE"])
+        with cluster.database(monkeypatch) as engine:
+            yield Config(str(FRONTEND.parent / "backend" / "alembic.ini")), engine, cluster
+        return
     if not request.config.getoption("--postgres-integration"):
         pytest.fail("Use --postgres-integration with the dedicated test database for browser tests.")
+    config, engine = request.getfixturevalue("postgres_migration_db")
+    yield config, engine, None
+
+
+def test_browser_workflows(browser_database, provider, monkeypatch, tmp_path):
     browser_cli = FRONTEND / "node_modules" / "@playwright" / "test" / "cli.js"
     if not browser_cli.is_file():
         pytest.fail("Run npm ci in frontend to install the browser test runner.")
     cert, key = make_test_certificate(tmp_path)
-    config, engine = request.getfixturevalue("postgres_migration_db")
+    config, engine, cluster = browser_database
     with engine.connect() as connection:
         schema = connection.dialect.default_schema_name
         if connection.dialect.name != "postgresql" or not re.fullmatch(
@@ -192,21 +212,33 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
         return packages
 
     monkeypatch.setattr(provider, "generate", generate)
-    command.upgrade(config, "head")
+    if cluster:
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, "head")
+    else:
+        command.upgrade(config, "head")
     seed_browser_accounts(engine)
     with engine.connect() as connection:
         revision = MigrationContext.configure(connection).get_current_revision()
         assert revision == ScriptDirectory.from_config(config).get_current_head()
         business_id = connection.scalar(select(Business.id).where(Business.display_name == "Shared Bakery"))
-    digest = profile_digest()
-    monkeypatch.setattr(settings, "creative_image_backend", "local_fake")
-    monkeypatch.setattr(settings, "creative_local_image_business_id", business_id)
-    monkeypatch.setattr(creative, "verified_profile", lambda _: digest)
-    monkeypatch.setattr(creative, "verify_demo_database", lambda connection: require_test_connection(connection, schema))
+    if cluster:
+        from browser_container import browser_worker
+
+        worker = browser_worker(cluster, engine, creative_store, business_id, monkeypatch)
+    else:
+        worker = nullcontext()
+        digest = profile_digest()
+        monkeypatch.setattr(settings, "creative_image_backend", "local_fake")
+        monkeypatch.setattr(settings, "creative_local_image_business_id", business_id)
+        monkeypatch.setattr(creative, "verified_profile", lambda _: digest)
+        monkeypatch.setattr(creative, "verify_demo_database", lambda connection: require_test_connection(connection, schema))
 
     dist = tmp_path / "dist"
-    env = {**os.environ}
-    env.pop(TEST_URL_ENV, None)
+    env = {key: value for key, value in os.environ.items()
+           if key not in (TEST_URL_ENV, "DATABASE_URL") and not key.startswith(("MARKETPILOT_STAGE", "MARKETPILOT_LINUX_"))}
+    env["MARKETPILOT_E2E_CONTAINER"] = "1" if cluster else "0"
     subprocess.run(
         ["node", "node_modules/vite/bin/vite.js", "build", "--outDir", str(dist), "--no-emptyOutDir"],
         cwd=FRONTEND, env=env, check=True, timeout=60,
@@ -229,7 +261,7 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
             if path.startswith("/__e2e/"):
                 req = Request(scope, receive)
                 payload = None
-                if compare_digest(req.headers.get("x-marketpilot-e2e", ""), token):
+                if (not cluster or path == "/__e2e/status") and compare_digest(req.headers.get("x-marketpilot-e2e", ""), token):
                     if path == "/__e2e/status":
                         payload = {
                             "database": TEST_DATABASE, "schema": schema, "revision": revision,
@@ -292,7 +324,7 @@ def test_browser_workflows(request, provider, monkeypatch, tmp_path):
         else:
             await frontend(scope, receive, send)
 
-    with serve_loopback(test_app, cert, key, monkeypatch) as url:
+    with worker, serve_loopback(test_app, cert, key, monkeypatch) as url:
         subprocess.run(
             ["node", str(browser_cli), "test", "--config", "e2e/playwright.config.mjs",
              "--output", str(tmp_path / "playwright")],

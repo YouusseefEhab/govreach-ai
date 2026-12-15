@@ -753,7 +753,27 @@ def test_container_lost_attempt_requires_exact_stop_proof(client, test_engine, s
     assert client.post(f"{path}-jobs/{job}/retry", headers={"Idempotency-Key": str(uuid4())}).status_code == 202
 
 
-@pytest.mark.parametrize("outcome", ["complete", "cancel", "child_exit", "uncertain_reap"])
+def test_fake_container_job_cannot_change_identity_or_fall_back(client, test_engine, store, monkeypatch):
+    business = UUID(client.headers["X-Business-ID"])
+    original = SimulatedContainer(business)
+    inject_container(monkeypatch, original)
+    path, options = create_plan(client)
+    key = uuid4()
+    first = queue(client, path, options, key).json()
+    original.profile = ContainerProfile("sha256:" + "2" * 64)
+    assert queue(client, path, options, key).json()["id"] == first["id"]
+    assert not creative.process_one(test_engine, store, container=original)
+    assert not creative.process_one(test_engine, store)
+    job = f"{path}-jobs/{first['id']}"
+    assert client.post(job + "/cancel").json()["state"] == "canceled"
+    assert client.post(job + "/retry", headers={"Idempotency-Key": str(uuid4())}).status_code == 503
+    with test_engine.connect() as db:
+        assert db.execute(select(container_attempts)).first() is None
+        assert db.scalars(select(reservations.c.local_image_profile_digest)).all() == [SimulatedContainer(business).profile.digest]
+    assert_empty(test_engine)
+
+
+@pytest.mark.parametrize("outcome", ["complete", "cancel", "child_exit", "uncertain_reap", "expired", "stale_fence"])
 def test_worker_with_actual_fake_container(client, test_engine, store, monkeypatch, outcome):
     image = os.environ.get("MARKETPILOT_STAGE3D_TEST_FAKE_IMAGE")
     if not image or test_engine.dialect.name != "postgresql":
@@ -783,17 +803,40 @@ def test_worker_with_actual_fake_container(client, test_engine, store, monkeypat
     def unavailable(*_):
         raise supervisor.UncertainStop("Synthetic daemon disconnection")
 
+    def before_publication(stage):
+        if stage != "promoted":
+            return
+        with test_engine.begin() as db:
+            if outcome == "expired":
+                session_id = db.scalar(select(jobs.c.session_id).where(jobs.c.id == UUID(job)))
+                db.execute(AuthSession.__table__.update().where(AuthSession.id == session_id).values(
+                    idle_expires_at=auth.utc_now() - timedelta(seconds=1),
+                ))
+            elif outcome == "stale_fence":
+                db.execute(jobs.update().where(jobs.c.id == UUID(job)).values(fence=uuid4()))
+
     monkeypatch.setattr(supervisor.Client, "exchange", exchange)
     if outcome == "uncertain_reap":
         monkeypatch.setattr(supervisor.Docker, "reap", unavailable)
     try:
-        assert creative.process_one(test_engine, store, container=container)
+        assert creative.process_one(test_engine, store, container=container, checkpoint=before_publication)
         attempt, slot = container_state(test_engine)
         assert attempt["container_id"] is not None
-        assert (slot["released_at"] is None) == (outcome == "uncertain_reap")
-        expected = {"complete": "completed", "cancel": "canceled", "child_exit": "failed", "uncertain_reap": "ambiguous"}
-        assert client.get(f"{path}-jobs/{job}").json()["state"] == expected[outcome]
-        assert len(client.get(path + "-variants").json()) == (outcome == "complete")
+        assert (slot["released_at"] is None) == (outcome in {"uncertain_reap", "stale_fence"})
+        expected = {"complete": "completed", "cancel": "canceled", "child_exit": "failed",
+                    "uncertain_reap": "ambiguous", "expired": "canceled", "stale_fence": "running"}
+        with test_engine.connect() as db:
+            state, fence = db.execute(select(jobs.c.state, jobs.c.fence).where(jobs.c.id == UUID(job))).one()
+            assert state == expected[outcome]
+            if outcome == "stale_fence":
+                assert fence != attempt["fence"]  # the obsolete worker cannot terminate another claim
+            assert len(db.execute(select(objects).where(objects.c.state == "sealed")).all()) == (outcome == "complete")
+        if outcome == "expired":
+            assert client.get(path + "-variants").status_code == 401
+            assert_empty(test_engine)
+        else:
+            assert client.get(f"{path}-jobs/{job}").json()["state"] == expected[outcome]
+            assert len(client.get(path + "-variants").json()) == (outcome == "complete")
     finally:
         monkeypatch.setattr(supervisor.Docker, "reap", reaping)
         if outcome == "uncertain_reap":

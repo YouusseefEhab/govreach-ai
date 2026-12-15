@@ -187,6 +187,84 @@ walkthrough option. No separate demo server, credentials or GPU are needed.
    the still-approved original. The simulation label follows the saved job
    even if the current server mode later changes.
 
+### Stage 4B.1 isolated CPU container walkthrough
+
+This is a test harness only. Use a fresh PowerShell terminal at the repository
+root with Docker Desktop Linux containers, Chrome, OpenSSL and the existing
+project dependencies. Preload the pinned PostgreSQL image and a reviewed
+[CPU fake build](../../local_ai_linux/README.md#build-and-run-the-fake-proof).
+The fake image ID below identifies the validated local build. If unavailable,
+stop and review the exact ID of a new **fake** build before using it. The
+harness checks the image profile and sandbox labels and never pulls images.
+
+```powershell
+if ($env:MARKETPILOT_TEST_DATABASE_URL -or $env:CI) { throw 'Use a fresh local test terminal.' }
+$env:MARKETPILOT_STAGE4B_FAKE_IMAGE = 'sha256:73eed53183379d02ac91ee09557bf27024408bd94a21a0a41258cb4af0525c73'
+$env:MARKETPILOT_TEST_OPENSSL = 'C:\Program Files\Git\usr\bin\openssl.exe'
+$env:MARKETPILOT_E2E_IMAGE_WALKTHROUGH = '1'
+Push-Location backend
+try {
+    .\.venv\Scripts\python.exe -B -m pytest -q -s --tb=short -p no:cacheprovider tests/browser_e2e.py
+    if ($LASTEXITCODE) { throw 'Stage 4B.1 verification failed.' }
+} finally {
+    Pop-Location
+    Remove-Item Env:MARKETPILOT_STAGE4B_FAKE_IMAGE,Env:MARKETPILOT_E2E_IMAGE_WALKTHROUGH,Env:MARKETPILOT_TEST_OPENSSL
+}
+```
+
+Do not supply `--postgres-integration`, a test database URL or Stage 3E
+variables. This mode creates a new PostgreSQL container on a random loopback
+port with a tmpfs data directory, checks the connected system identifier
+and schema, and migrates on that connection. It uses ephemeral TLS, a private
+temporary media root and synthetic accounts. No separate API or worker startup
+is needed.
+
+1. Watch Chrome sign in, create a bilingual marketing campaign and submit a
+   simulated image job. The first CPU frame is deliberately rejected before
+   composition. The failed job must have no draft.
+2. The browser retries as a new job. Inspect the English PNG marked
+   **Simulated AI image**. When prompted, click **Approve** within 90 seconds.
+   Without that click the visible walkthrough stops. For automated regression
+   only, set the walkthrough flag to `'0'` so Playwright performs the explicit
+   owner click in headless Chrome.
+3. Watch the owner request a revision, render the Arabic version in RTL,
+   and compare both. The English version stays approved and the Arabic
+   revision stays a draft. The viewer cannot approve or generate. A different
+   business cannot fetch the PNG.
+
+Each distinct admission runs through the normal quota and session checks and
+one background worker. The worker checks the reservation, job, nonce and fence
+before launching the CPU container. Neither the browser nor the server's test
+HTTP routes select or start a container directly. Expect three confirmed
+removals and sealed counts of 0, 1 and 1. If stop evidence is uncertain, keep
+the disposable cluster and its hold for investigation. Do not retry a held job
+or remove the cluster to clear a hold. The fixture uses tmpfs, so preserve
+evidence before any host restart.
+
+#### Future browser GPU authorization (proposal only)
+
+The [Stage 3E contract](../../local_ai_linux/STAGE3E-APPROVAL.md#obtaining-and-verifying-the-authorization)
+authorizes specific backend pytest cases only. Its signatures cannot authorize
+browser execution. The fake harness above must never accept a model or a real
+GPU adapter. A future, separately reviewed launcher would need all of the following.
+
+- Resolve the exact image's full-layer scan, CVE disposition, driver and WSL
+  exposure, model provenance, safety checker and sandbox evidence. Verify two
+  distinct Ed25519 trust anchors through the independent review system.
+- Define a separate signing domain and exact browser case. Both the independent
+  security reviewer and project owner must sign the same canonical payload
+  binding the final commit, profile, image, model and wheel pins, host, Docker
+  daemon, disposable PostgreSQL container/system/endpoint, private root, ledger,
+  synthetic tenant, actor, campaign, immutable plan, locale, ratio, expiry
+  and total wall budget including cleanup. Bind a single request nonce and
+  atomically associate it with one job and one fenced dispatch.
+- Verify live identity before writes and consume the signed claim durably
+  before launch. No retry, cancellation test, second language, or revision
+  under that claim. A crash burns it. Keep approval material and Docker access
+  outside the browser. Require the existing session, CSRF, quota, safety,
+  watchdog, confirmed-stop, and private sealing checks. Preserve unresolved
+  holds. Show a single private draft for a human owner decision. No publishing.
+
 ## Advanced review
 
 Restart the backend after updating the checkout, even when Vite has already

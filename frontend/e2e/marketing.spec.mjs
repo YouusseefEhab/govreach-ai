@@ -520,28 +520,97 @@ test('Arabic synthetic video plays and seeks over private HTTPS ranges', async (
   await expect(preview).toHaveCount(0)
 })
 
-test('owner keeps an approved version while requesting, rendering and comparing a revision', { tag: '@image-demo' }, async ({ page, request }) => {
+async function retryContainerDraft(page, request, campaign, headers) {
+  const jobs = campaign + '/creative-jobs'
+  await button(page, 'Creative').click()
+  await page.getByLabel('Arabic headline').fill('معجنات Cairo 24')
+  await page.getByLabel('Arabic description').fill('استلم علبة المعجنات يوم الجمعة.')
+  await button(page, 'Save creative plan').click()
+  const generate = button(page, 'Generate AI Image')
+  await expect(generate).toBeEnabled()
+  const plan = await page.getByLabel('Plan revision').inputValue()
+  const input = { plan_id: plan, locale: 'en', ratio: '1:1' }
+  const unsigned = { 'X-Business-ID': headers['X-Business-ID'], Origin: headers.Origin, 'Idempotency-Key': crypto.randomUUID() }
+  expect((await request.post(jobs, { headers: unsigned, data: input })).status()).toBe(401)
+  expect((await page.request.post(jobs, { headers: unsigned, data: input })).status()).toBe(403)
+  expect((await page.request.post(jobs, {
+    headers: { ...headers, 'Idempotency-Key': crypto.randomUUID() }, data: { ...input, provider: 'gpu' },
+  })).status()).toBe(422)
+  expect(await (await page.request.get(jobs, { headers })).json()).toEqual([])
+  const [initial] = await Promise.all([
+    responseFor(page, 'POST', jobs),
+    generate.evaluate((element) => { element.form.requestSubmit(); element.form.requestSubmit() }),
+  ])
+  expect(initial.status()).toBe(202)
+  const data = initial.request().postDataJSON()
+  expect(data).toEqual(input)
+  const key = await initial.request().headerValue('idempotency-key')
+  const replay = await page.request.post(jobs, { headers: { ...headers, 'Idempotency-Key': key }, data })
+  expect(replay.status()).toBe(202)
+  expect((await replay.json()).id).toBe((await initial.json()).id)
+  const row = page.locator('.creative li').filter({ hasText: 'Simulated AI image' })
+  await expect(row).toContainText('The simulation failed. No draft was saved.', { timeout: 35_000 })
+  expect(await (await page.request.get(campaign + '/creative-variants', { headers })).json()).toEqual([])
+  const [retry] = await Promise.all([
+    responseFor(page, 'POST', /\/creative-jobs\/[^/]+\/retry$/), button(row, 'Retry').click(),
+  ])
+  expect(retry.status()).toBe(202)
+  const card = page.locator('.creative__variant')
+  await expect(card).toContainText('Draft', { timeout: 35_000 })
+  await expect(card).toContainText('Simulated AI image')
+  await expect(card).toContainText('en / 1:1')
+  const image = card.getByRole('img')
+  await expect.poll(() => image.evaluate((img) => img.naturalWidth)).toBeGreaterThan(0)
+  const media = await image.getAttribute('src')
+  expect(media).toMatch(/^\/api\/v1\/businesses\/[^/]+\/creative-assets\/[^/]+\/media$/)
+  const png = await page.request.get(media)
+  expect(png.status()).toBe(200)
+  expect(png.headers()).toMatchObject({
+    'content-type': 'image/png', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+    'cross-origin-resource-policy': 'same-origin',
+  })
+  expect((await request.get(media)).status()).toBe(401)
+  return { media, data }
+}
+
+test('owner keeps an approved version while requesting, rendering and comparing a revision', { tag: ['@image-demo', '@cpu-container'] }, async ({ page, request }) => {
   await signIn(page, 'creative-owner')
   await selectBusiness(page)
   await createCampaign(page, 'Synthetic creative revision history')
   const campaign = campaignPath(page)
   const headers = await tenantHeaders(page)
-  const plan = await page.request.post(campaign + '/creative-plans', { headers, data: { theme: 'blue' } })
-  expect(plan.status()).toBe(201)
-  const original = await page.request.post(campaign + '/creative-jobs', {
-    headers: { ...headers, 'Idempotency-Key': crypto.randomUUID() },
-    data: { plan_id: (await plan.json()).id, locale: 'en', ratio: '1:1' },
-  })
-  expect(original.status()).toBe(202)
+  const container = process.env.MARKETPILOT_E2E_CONTAINER === '1'
   const work = () => request.post('/__e2e/creative/step', { headers: { 'X-MarketPilot-E2E': token } })
-  expect(await (await work()).json()).toMatchObject({ processed: true })
-  await button(page, 'Creative').click()
+  let proof
+  if (container) {
+    proof = await retryContainerDraft(page, request, campaign, headers)
+  } else {
+    const plan = await page.request.post(campaign + '/creative-plans', { headers, data: { theme: 'blue' } })
+    expect(plan.status()).toBe(201)
+    const original = await page.request.post(campaign + '/creative-jobs', {
+      headers: { ...headers, 'Idempotency-Key': crypto.randomUUID() },
+      data: { plan_id: (await plan.json()).id, locale: 'en', ratio: '1:1' },
+    })
+    expect(original.status()).toBe(202)
+    expect(await (await work()).json()).toMatchObject({ processed: true })
+    await button(page, 'Creative').click()
+  }
   const card = page.locator('.creative__variant').first()
   await expect(card.getByRole('img')).toBeVisible()
+  const manual = container && !process.env.CI && process.env.MARKETPILOT_E2E_IMAGE_WALKTHROUGH === '1'
+  const approve = button(card, 'Approve')
+  const reviewPath = /\/creative-variants\/[^/]+\/review$/
+  if (manual) {
+    await approve.focus()
+    console.log('Review the simulated English draft in Chrome. Click Approve within 90 seconds to continue.')
+  }
   const [approval] = await Promise.all([
-    responseFor(page, 'PATCH', /\/creative-variants\/[^/]+\/review$/), card.getByRole('button', { name: 'Approve' }).click(),
+    page.waitForResponse((response) => response.request().method() === 'PATCH' && reviewPath.test(new URL(response.url()).pathname),
+      { timeout: manual ? 90_000 : 15_000 }),
+    manual ? undefined : approve.click(),
   ])
   expect(approval.status()).toBe(200)
+  expect(await approval.json()).toMatchObject({ review_status: 'approved' })
   await card.getByRole('button', { name: 'Inspect version' }).click()
   const inspector = page.getByRole('region', { name: 'Inspect version' })
   await expect(inspector.getByRole('heading', { name: 'Review history' })).toBeVisible()
@@ -558,13 +627,24 @@ test('owner keeps an approved version while requesting, rendering and comparing 
   await button(page, 'Prepare revision').click()
   await expect(page.getByLabel('Plan revision')).toBeFocused()
   await page.getByLabel('Aspect ratio').selectOption('16:9')
+  if (container) {
+    await page.getByLabel('Language', { exact: true }).selectOption('ar-EG')
+    await button(page, 'ع').click()
+    await expect(page.locator('html')).toHaveAttribute('dir', 'rtl')
+  }
   const [revision] = await Promise.all([
-    responseFor(page, 'POST', campaign + '/creative-jobs'), button(page, 'Generate AI Image').click(),
+    responseFor(page, 'POST', campaign + '/creative-jobs'),
+    button(page, container ? 'إنشاء صورة بالذكاء الاصطناعي' : 'Generate AI Image').click(),
   ])
   expect(revision.status()).toBe(202)
   expect(revision.request().postDataJSON().revision_request_id).toMatch(/^[0-9a-f-]{36}$/)
-  expect(await (await work()).json()).toMatchObject({ processed: true })
-  await expect(page.locator('.creative__variant')).toHaveCount(2, { timeout: 12_000 })
+  if (!container) expect(await (await work()).json()).toMatchObject({ processed: true })
+  await expect(page.locator('.creative__variant')).toHaveCount(2, { timeout: container ? 35_000 : 12_000 })
+  if (container) {
+    await expect(card).toContainText('صورة بمحاكاة الذكاء الاصطناعي')
+    await expect(card).toContainText('ar-EG / 16:9')
+    await button(page, 'EN').click()
+  }
   const variants = await (await page.request.get(campaign + '/creative-variants', { headers })).json()
   const [revised, initial] = variants
   expect(revised).toMatchObject({ review_status: 'draft', source_variant_id: initial.id })
@@ -578,6 +658,27 @@ test('owner keeps an approved version while requesting, rendering and comparing 
   await expect(compare.getByText('Rendered files differ')).toBeVisible()
   await expect(compare.getByRole('combobox', { name: 'Version A', exact: true }).locator('option:checked')).toHaveText(/Plan revision 1/)
   await expect(compare).not.toContainText('NaN')
+  if (container) {
+    const path = new URL(page.url()).pathname
+    await signOut(page)
+    await signIn(page, 'viewer')
+    await page.goto(path)
+    await button(page, 'Creative').click()
+    await expect(card).toContainText('Draft')
+    await expect(button(page, 'Approve')).toHaveCount(0)
+    const viewer = await tenantHeaders(page)
+    const denied = await page.request.patch(campaign + '/creative-variants/' + revised.id + '/review', {
+      headers: viewer, data: { decision: 'approved', expected_version: revised.review_version },
+    })
+    expect(denied.status()).toBe(403)
+    expect((await page.request.post(campaign + '/creative-jobs', {
+      headers: { ...viewer, 'Idempotency-Key': crypto.randomUUID() }, data: proof.data,
+    })).status()).toBe(403)
+    await signOut(page)
+    await signIn(page, 'other')
+    expect((await page.request.get(proof.media)).status()).toBe(404)
+    return
+  }
   await useLegacyCreativeList(page)
   await expect(page.locator('.creative__variant').getByRole('img')).toHaveCount(2)
   await expect(page.locator('.creative__variant').getByText(/^Approved\s*·/)).toHaveCount(1)
