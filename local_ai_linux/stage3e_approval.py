@@ -111,17 +111,24 @@ class Approval:
 
 
 def read_approval(path):
+    raw, payload = _authenticate(path, FIELDS, DOMAIN, REVIEWERS, OWNERS)
+    if payload["scope"] != SCOPE or payload["cases"] not in (CASES[:1], CASES):
+        raise ValueError("Stage 3E approval scope does not match this run")
+    return _binding(path, raw, payload)
+
+
+def _authenticate(path, fields, domain, reviewers, owners):
     raw = _json(_external(path), limit=8192)
     envelope = json.loads(raw, object_pairs_hook=_unique_object)
     if not isinstance(envelope, dict) or set(envelope) != {"payload", "signatures"}:
         raise ValueError("Stage 3E requires an authenticated approval envelope")
     payload, signatures = envelope["payload"], envelope["signatures"]
-    if (not isinstance(payload, dict) or set(payload) != FIELDS or not isinstance(signatures, dict)
+    if (not isinstance(payload, dict) or set(payload) != fields or not isinstance(signatures, dict)
             or set(signatures) != {"independent_reviewer", "project_owner"}):
         raise ValueError("Invalid Stage 3E approval envelope")
-    message = DOMAIN + json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    message = domain + json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     identities, keys = set(), set()
-    for role, trust, decision in (("independent_reviewer", REVIEWERS, "approved"), ("project_owner", OWNERS, "accepted")):
+    for role, trust, decision in (("independent_reviewer", reviewers, "approved"), ("project_owner", owners, "accepted")):
         proof = signatures[role]
         if (not isinstance(proof, dict) or set(proof) != {"public_key", "signature"}
                 or not isinstance(proof["public_key"], str) or not re.fullmatch(r"[a-f0-9]{64}", proof["public_key"])
@@ -136,9 +143,12 @@ def read_approval(path):
         _verify_signature(key, bytes.fromhex(proof["signature"]), message)
         keys.add(fingerprint)
         identities.add(identity)
+    return raw, payload
 
+
+def _binding(path, raw, payload):
     candidate = REAL_CONTAINER_CANDIDATE
-    if (payload["scope"] != SCOPE or payload["cases"] not in (CASES[:1], CASES) or payload["image"] != candidate.image
+    if (payload["image"] != candidate.image
             or payload["profile_digest"] != candidate.digest or payload["commit"] != committed_revision()
             or payload["host_id"] != machine_id() or not _uuid(payload["approval_id"]) or not _uuid(payload["ledger_id"])
             or type(payload["wall_seconds"]) is not int or not 60 < payload["wall_seconds"] <= MAX_SECONDS

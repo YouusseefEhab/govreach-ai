@@ -173,6 +173,16 @@ def staged_gpu_test(*, preflight, url, review_file, root, deadline, model, busin
     approval = read_approval(review_file)
     launched_deadline(approval)
     _match_preflight(approval, preflight, url, root)
+    with _verified_stage(preflight, url, root, deadline, model) as (copy, review, pending):
+        adapter = GpuTestContainerAdapter(REAL_CONTAINER_CANDIDATE, business_id, review, preflight, url, review_file,
+                                          root, copy, deadline, observe)
+        pending.append(adapter)
+        yield adapter
+
+
+@contextmanager
+def _verified_stage(preflight, url, root, deadline, model):
+    """Staging only. Does not confer authority to launch a container."""
     preflight.check_target(url)
     if monotonic() >= deadline:
         raise TimeoutError("Stage 3E staging deadline expired")
@@ -190,18 +200,16 @@ def staged_gpu_test(*, preflight, url, review_file, root, deadline, model, busin
     if monotonic() >= deadline:
         raise TimeoutError("Stage 3E source verification deadline expired")
     stage = Path(mkdtemp(prefix=STAGING_PREFIX, dir=root))
-    adapter = None
+    adapters = []
     try:
         copy = stage / "bundle"
         shutil.copytree(model, copy, symlinks=True)
         verify_model(copy)
         if monotonic() >= deadline:
             raise TimeoutError("Stage 3E staging deadline expired")
-        adapter = GpuTestContainerAdapter(REAL_CONTAINER_CANDIDATE, business_id, review, preflight, url, review_file,
-                                          root, copy, deadline, observe)
-        yield adapter
+        yield copy, review, adapters
     finally:
-        if adapter is None or not adapter.pending:
+        if not any(adapter.pending for adapter in adapters):
             if stage.parent != root or stage.resolve(strict=True) != stage or not _regular(stage, directory=True):
                 raise ValueError("Cannot verify the disposable model staging directory")
             shutil.rmtree(stage)
