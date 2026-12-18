@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 from threading import Event
@@ -56,6 +57,27 @@ def checked_review(system_id="1", port=65000):
     root = Path(__file__).resolve().parents[2] / "local_ai_linux"
     return ReviewedGpuTest(REAL_CONTAINER_CANDIDATE.digest, system_id, port,
                            (root / "model_manifest.json").read_bytes(), (root / "linux-amd64-cu126.lock.json").read_bytes())
+
+
+def test_offline_candidate_matches_pinned_scan_and_preserves_cuda_payload(gpu_module):
+    from local_ai_linux.audit_layers import PINS
+
+    root = Path(__file__).resolve().parents[2] / "local_ai_linux"
+    prior, candidate = [json.loads((root / f"stage4b{stage}-scan.json").read_bytes()) for stage in (2, 3)]
+    for scan in (prior, candidate):
+        assert PINS[scan["manifest"]] == (scan["config"], len(scan["layers"]), scan["image"])
+    assert candidate["image"] == REAL_CONTAINER_CANDIDATE.image != prior["image"]
+    assert REAL_CONTAINER_CANDIDATE.digest == "b7bf508b9a07f130cb33705c03559faecd95443ee3a3e58f0eaa4daa32a7f9c1"
+    assert not REAL_CONTAINER_CANDIDATE.real_routing_enabled
+    assert candidate["layers"][1]["diff_id"] == prior["layers"][8]["diff_id"]
+    assert candidate["locked_versions_matched"] == 71
+    assert candidate["wheel_elf_record_hashes_matched"] == 182
+    assert candidate["unassigned_elf"] == prior["unassigned_elf"]
+    assert candidate["database"] == prior["database"] and candidate["scanner"] == prior["scanner"]
+    removed = {r[3] for r in prior["matches"]} - {r[3] for r in candidate["matches"]}
+    pip = {r[3] for r in prior["matches"] if r[1] == "pip"}
+    assert len(pip) == 6
+    assert pip | {"CVE-2026-124851", "CVE-2026-135901"} <= removed
 
 
 def test_gpu_profile_requires_pinned_bytes_and_separate_live_approval(gpu_module, tmp_path):

@@ -71,10 +71,10 @@ class ContainerProfile:
         return self.digest
 
 
-# Stage 3C hardware candidate. A separate approval must attest to the full
+# Stage 4B.3 hardware candidate. A separate approval must attest to the full
 # profile digest after the offline bundle and image-level audits are complete.
 REAL_CONTAINER_CANDIDATE = ContainerProfile(
-    image="sha256:0b14f641a5e0579d7e2ed1a28c2ab1fda4e47be3c64242d2c8576743808522b0",
+    image="sha256:903e3579041eca57725088239686dda703d0adeaa5db29fa32bee81bca5dcb68",
     mode="gpu",
     model_manifest_sha256="999f1489ec3e42ce17d4217161b2dbf9f26c7169b632a7470cfdff0858a98038",
     wheel_lock_sha256="5d71b9f803d7b922147c35c635d3d6c801d472e52595a8bd7953ab2f1dcbdbf8",

@@ -9,11 +9,18 @@ from pathlib import Path, PurePosixPath
 import re
 import sys
 
+if __package__:
+    from .audit_layers import PINS, require
+else:
+    from audit_layers import PINS, require
+
 
 def summarize(root):
     inventory = root / "layers/inventory.json"
     findings = root / "findings.json"
     data = json.loads(inventory.read_bytes())
+    config, count, image = PINS[data["manifest"]]
+    require(data["config"] == config and len(data["layers"]) == count)
     results = json.loads(findings.read_bytes())
     entries = data.pop("entries")
     visible = {a["path"]: a for a in entries}
@@ -71,7 +78,7 @@ def summarize(root):
             layers.add(int(layer))
     rows = [[*key, *v[:-1], sorted(v[-1])] for key, v in sorted(unique.items())]
     data.update(
-        image="sha256:0b14f641a5e0579d7e2ed1a28c2ab1fda4e47be3c64242d2c8576743808522b0",
+        image=image,
         platform="linux/amd64", scan_scope="Grype directory over separate layer files, not reachability or clearance",
         catalogued_packages=int(re.search(r"gathered packages packages=(\d+)", (root / "scanner.log").read_text())[1]),
         locked_versions_matched=len(packages), wheel_elf_record_hashes_matched=len(verified),

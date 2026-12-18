@@ -4,7 +4,281 @@
 the candidate and the proposed bounded test. The reviewer must supply their
 own approval record. The current application and demo have no real GPU route.
 
-## Immutable candidate
+## Stage 4B.3 candidate — BLOCKED, NON-AUTHORIZING
+
+Built and scanned on 2026-12-16, evidence reviewed on 2026-12-18. The following
+IDs supersede the old hardware candidate for **all new** decisions. The historical
+Stage 3E and 4B.2 evidence below does not clear this build. Never carry a signature
+forward. Stage 4B.2 commit `6933bb9ab3542ebc00078d2bc3d72e15033e8cc1` predates
+the new profile. Bind a future clean, reviewed, CI-passing commit including the
+verified public anchors. Both browser trust maps are empty. No decision has been made.
+
+| Current item | SHA-256 |
+| --- | --- |
+| Canonical profile | `b7bf508b9a07f130cb33705c03559faecd95443ee3a3e58f0eaa4daa32a7f9c1` |
+| Docker image ID / index | `sha256:903e3579041eca57725088239686dda703d0adeaa5db29fa32bee81bca5dcb68` |
+| Linux AMD64 manifest | `sha256:a444d3195d644dc244acc44285991f4e87bbd86c73bd85308520e950c74aced4` |
+| Config | `sha256:fabfc501d9395ffcf349dd44f6f77e418cce43957bfa74cf5030500b50f0385b` |
+| Model manifest | `999f1489ec3e42ce17d4217161b2dbf9f26c7169b632a7470cfdff0858a98038` |
+| CUDA 12.6 wheel lock | `5d71b9f803d7b922147c35c635d3d6c801d472e52595a8bd7953ab2f1dcbdbf8` |
+
+The local cache check verified all 15 files (5,482,652,200 bytes) for SD 1.5
+revision `451f4fe16113bff5a5d2269ed5ad43b0592e9a14`. The image has no weights.
+All 23,214 regular dependency files and six application files matched the prior image.
+The CUDA layer diff ID is `sha256:f229b3aac7d3841c364a9946fbeb3de0ca12f653037637f8d08d6f60ae75b1c5`.
+The image's runtime.py hash is `67696eaddf70a9292cf7d31166020b10f1da098ea47254f0a11e6b8541c0c834`.
+Its standalone AST matched the checkout after selecting the non-package import branch.
+It is not byte-identical to current source. The required checker, 512-square FP16
+20-step contract, isolated entrypoint, UID/GID 65532 and existing launcher restrictions
+remain. The new candidate was never started. Checker execution, import compatibility
+after pip removal, actual driver boundary and live output are **unverified**.
+
+### Patch provenance and offline reproduction
+
+[Dockerfile.stage4b3](Dockerfile.stage4b3) uses the eight common verified parent
+layers, installs three exact Debian packages offline as build-only root and flattens
+the patched filesystem before copying the frozen dependencies and lock. No registry
+fallback or package resolution is required. Retain the previous image and CPU-only
+test target as historical dependencies. Do not substitute either for this candidate.
+The unchanged CPU fixture still has the earlier package exposure. Keep it isolated
+and synthetic until separately rebuilt and re-pinned.
+
+The trixie-security InRelease dated 2026-12-15 21:13:20 UTC (expires Dec 22
+21:13:20 UTC) verified with the [Debian security key](https://ftp-master.debian.org/keys.html)
+`5E04A1E3223A19A20706E20F9904613D4CCE68C6`. Signed main/binary-amd64/Packages.xz
+was 329,280 bytes, SHA-256 `2197ec46290cdc4d5cb8419d0037cb8ca17027a92c0d3e52468b52fcf0a1d758`.
+The three package hashes in the recipe matched that index. Recheck current signed
+metadata and freshness before a new build. Stop on a mismatch. Place only the three
+verified files in a fresh private external absolute directory under `$work\patches`.
+Use [Debian security](https://deb.debian.org/debian-security/pool/updates/main/)
+paths relative to that URL.
+
+| Local file | Debian pool suffix |
+| --- | --- |
+| libzstd1.deb | libz/libzstd/libzstd1_1.5.7+dfsg-1+deb13u1_amd64.deb |
+| login.defs.deb | s/shadow/login.defs_4.17.5-0+deb13u1_all.deb |
+| passwd.deb | s/shadow/passwd_4.17.5-0+deb13u1_amd64.deb |
+
+PowerShell from the repository root, in a trusted build environment. Check engine
+and parent identities first. Use a fresh tag on every build. Timestamps and build
+attestations can change IDs. Re-inventory and review any different ID before use.
+
+```powershell
+$py = "$PWD\backend\.venv\Scripts\python.exe"
+$pipe = 'npipe:////./pipe/dockerDesktopLinuxEngine'
+$fake = 'sha256:73eed53183379d02ac91ee09557bf27024408bd94a21a0a41258cb4af0525c73'
+$gpu = 'sha256:0b14f641a5e0579d7e2ed1a28c2ab1fda4e47be3c64242d2c8576743808522b0'
+docker --host $pipe image save --platform linux/amd64 -o "$work\fake.tar" $fake
+if ($LASTEXITCODE) { throw 'Missing CPU parent' }
+docker --host $pipe image save --platform linux/amd64 -o "$work\gpu.tar" $gpu
+if ($LASTEXITCODE) { throw 'Missing GPU parent' }
+& $py -B local_ai_linux/prepare_rebase.py $work "$work\fake.tar" "$work\gpu.tar"
+if ($LASTEXITCODE) { throw 'Invalid inputs' }
+$layout = $work.Replace('\','/')
+$tag = 'marketpilot-stage4b3-gpu:candidate-' + [guid]::NewGuid().ToString('N')
+docker --host $pipe build --platform linux/amd64 --network none --pull=false --target gpu `
+  --build-context "sourcegpu=oci-layout://$layout/gpu@sha256:712adfbf1526bcc0e63656d9955ab719e009bd909fdc6dfb0f541706a7324251" `
+  --build-context "sourcefake=oci-layout://$layout/fake@sha256:940999fe71c4f398716cc077c6ad904227a037985d57a7e9b8ef11c6805afc04" `
+  --build-context "patches=$work\patches" -f "$work\Dockerfile" --iidfile "$work\candidate.id" -t $tag local_ai_linux
+if ($LASTEXITCODE) { throw 'Build failed' }
+$id = Get-Content "$work\candidate.id" -First 1
+docker --host $pipe image inspect $id --format '{{.Id}} {{.Os}}/{{.Architecture}} {{.Config.User}} {{json .RootFS.Layers}}'
+```
+
+Use the Stage 4B.2 bounded scan block below **starting at image inspect** with
+the current ID and empty audit directory, keeping all age and timeout checks.
+Compare the engine's ordered diff IDs against [stage4b3-scan.json](stage4b3-scan.json).
+The archive proves the selected manifest and config separately from the local
+index. Preserve raw reports under controlled access. Never commit scanner logs.
+
+### Current scan — 2026-12-18, clearance withheld
+
+Grype 0.122.1 reported a valid v6.1.11 database built 2026-12-18T06:20:06Z.
+The bounded directory scan finished in 243 seconds. The four layer digests and
+diff IDs match the candidate. Rechecked every staged regular file against the
+inventory. Only seven Windows staging aliases changed (240 total, no ELF or
+wheel metadata renamed). The content hashes and original paths all match.
+Preserve the restricted evidence separately from the repository.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Inventory | `38d9470d16e55da1ad28e7a92f90bbb061aafcd6eb4b1459b59e9fa774d790d5` |
+| Findings | `ae470c1d4cf4a568d0c78b972ad6485605c2f15b70005c54474a6601a704019a` |
+| Scanner log | `802cba79a2464a2811f34438f5a75741a5bc4bbe549526336596b8f1d1a403ca` |
+
+179 catalogued packages, 220 raw matches, 101 advisory IDs and 214 component
+rows (2 critical, 62 high, 74 medium, 15 low, 61 negligible). The refreshed
+result contains all 204 rows in the fixed-date comparison below plus exactly
+these ten new rows. All ten belong to layer 0 of the final filesystem.
+
+* **Likely source-package false positives.** The two critical perl-base matches
+  [151128](https://security-tracker.debian.org/tracker/CVE-2026-151128) and
+  [151129](https://security-tracker.debian.org/tracker/CVE-2026-151129) require
+  Module::Load. No Module/Load.pm in any member or link target. The high
+  libsqlite3-0 [119586](https://security-tracker.debian.org/tracker/CVE-2026-119586)
+  requires the SQLite shell's .recover command. No shell binary is present.
+  The sqlite3 directory is Python's library. Recheck runtime mounts and bundled
+  implementations before closing any finding.
+* **Present, disposition required.** perl-base ships File::Path 2.18, below
+  2.21. CVE-2026-139841, 139842, 139843 and 139845 cover file permission
+  changes, resource exhaustion and blocking operations. The application has no
+  intended Perl invocation, user-selected paths or writable shared directory.
+  Require a patched Debian package, verified removal or explicit residual-risk
+  decision. The libsqlite3-0 [FTS5 issue](https://security-tracker.debian.org/tracker/CVE-2026-152923)
+  needs SQL execution. The runtime accepts no SQL or database files. The low
+  libc-bin and libc6 [resolver matches](https://security-tracker.debian.org/tracker/CVE-2026-148716)
+  involve DNS replies under RES_NOAAAA. Keep networking denied. Confirm these
+  assumptions under the actual identity and check for vendor fixes before use.
+* **Historical layers and backports** are assessed separately below. No pip,
+  Zstandard 124851 or shadow 135901 recurrence. The new feed adds findings
+  without changing image bytes. No waiver, driver or native library clearance
+  follows from these results. Refresh again on expiry or material changes.
+
+### Fixed-date comparison and residual exposure
+
+Same Grype 0.122.1 and database (2026-12-12T06:22:59Z) at both scan times.
+This is a controlled comparison. Use the newer assessment above for triage.
+The four verified layers completed directory scanning in 292 s under the same
+limits. All 27,187 regular files were hashed. 233 alternate paths included no
+ELF or wheel metadata. No whiteouts. Links were recorded and not followed.
+
+| Measure | Stage 4B.2 | Stage 4B.3 |
+| --- | ---: | ---: |
+| Layers / catalogued packages including repeats | 10 / 433 | 4 / 179 |
+| Raw matches / distinct identifiers | 909 / 121 | 210 / 92 |
+| Component-version-advisory rows | 310 | 204 |
+| High / medium / low / negligible rows | 105 / 108 / 22 / 75 | 61 / 69 / 13 / 61 |
+| Final dpkg packages / pinned Python distributions | 87 / 71 | 87 / 71 |
+
+No new package-name/advisory pair appeared. Of 29 IDs removed, 21 were absent
+from the previous final-package approximation (last dpkg snapshot, Python and
+gzip, excluding replaced OpenSSL 3.5.9). That comparison is **100 → 92** IDs.
+Source names such as gcc-14 and systemd recur alongside installed binary packages.
+Neither counts nor severity ratings establish runtime reachability.
+
+* [Zstandard CVE-2026-124851](https://security-tracker.debian.org/tracker/CVE-2026-124851)
+  fixed by libzstd1 1.5.7+dfsg-1+deb13u1. [Shadow CVE-2026-135901](https://security-tracker.debian.org/tracker/CVE-2026-135901)
+  remediated by passwd/login.defs 1:4.17.5-0+deb13u1. No UID/GID mapping tools.
+* Removed pip 25.0.1, entry points and ensurepip including bundled installer.
+  All six runtime pip advisories disappeared (GHSA suffixes 4xh5-x5gv-qwph,
+  58qw-9mgm-455v, 6vgw-5pg2-w6jp, jp4c-xjxw-mgf9, qwm4-qh6w-59xr,
+  wf93-45jw-7689). Archive parsing, path traversal, update and index risks still
+  matter for the original build. Reverify wheel provenance before clearance.
+* The 61 high rows cover 18 IDs. Debian gzip 1.13-1+deb13u1 fixes
+  [41991](https://security-tracker.debian.org/tracker/CVE-2026-41991) and
+  [41992](https://security-tracker.debian.org/tracker/CVE-2026-41992) despite
+  upstream binary version matches. Perl CPAN/Meta/YAML.pm, Pod/Text.pm and
+  Archive/Tar.pm absent (CVE-2026-148636, 82560, 9538). Likely inapplicable,
+  retain for review.
+* [Debian tracker](https://security-tracker.debian.org/tracker/) triage, 2026 IDs
+  unless stated otherwise. No expected mount/nsenter path (76642, 78408–78410),
+  infocmp (CVE-2025-69720), database/FTS input (119373, 119374, 119379), or
+  DTLS (95690). Fixed paths and private mounts reduce ACL race exposure (54369,
+  54370). C.UTF-8 limits locale exposure (146837, 146838). These are constraints,
+  not fixes. Review actual call paths and require patches or explicit disposition.
+  Prioritize libstdc++ 14.2.0-19 (102010, 95619) because native code is loaded.
+* Fourteen CPython 3.12.16 binary findings remain. Grype fixed-version suggestions
+  on other branches do not establish 3.12 fixes. Check the [3.12 security changelog](https://docs.python.org/3.12/whatsnew/changelog.html)
+  including 16052, 115791, 124249, 116566 and 115559. No intended web cookie,
+  archive CLI, resolver or mail input. Require per-ID branch review and rebase if
+  applicable. No complete native clearance. Of 928 ELF files, 664 mapped to
+  dpkg, 182 matched wheel RECORD hashes, and 82 unchanged /usr/local files lack
+  package attribution. Require trusted upstream evidence for those files, nested
+  components, statically linked codecs and CUDA libraries. Only 23 ELF paths
+  changed (libzstd and 22 shadow tools). Directory coverage cannot attest driver
+  mounts, dynamic linkage, Linux link behavior or absence of vulnerabilities.
+
+### Host clearance and the single browser attempt
+
+**NO-GO, 2026-12-18.** Rechecked Windows 11 26H2 26300.10075, Docker Desktop
+4.87.0.236836, Engine 29.7.2 and GeForce RTX 3060 Laptop 6144 MiB R610 610.60.
+WSL is now 3.0.5.0 with kernel 6.18.58.1-1. The running engine reports
+6.18.58.1-microsoft-standard-WSL2. The older 4B.2 kernel observations are
+historical. The two image IDs, their 10 and 4 ordered diff IDs, non-root users,
+entrypoints, boundary labels and all six previous raw report hashes matched.
+The CPU-only suite passed 24 tests with five skips, including isolation and
+confirmed container removal. The focused backend suite passed 147 with 22 skips.
+Neither suite validates GPU access. No host maintenance or CUDA test performed.
+
+**Preservation prerequisite.** The operator identified the original PG16
+engine as Docker Desktop Hyper-V. The WSL2 engine does not show the original
+container or volume. A context name alone cannot distinguish those backends.
+A running PG17 workload must not be assumed to replace it.
+Do not run Compose up/down, restore into a live instance, switch engines or
+restart anything to resolve this discrepancy. Retain the private backup and
+media fingerprints outside Git. The three pre-switch PG16 dump headers match
+the expected database names. The globals export exists. The operator reported
+three successful hash comparisons on December 11. No reference sidecar was
+present alongside the dumps and no restore is attested. The Hyper-V disk
+could not be independently checked. This does not establish recoverability
+or coverage of recent changes. Require
+operator confirmation of current, restorable backups and a maintenance window.
+Follow [Docker's backup procedure](https://docs.docker.com/desktop/settings-and-maintenance/backup-and-restore/)
+for protected off-engine volume data and image exports. Never copy a running VHDX.
+Keep current and superseded images by ID, including their index descriptors,
+and preserve evidence outside temporary storage. After maintenance compare
+the same engine, volumes, image IDs, backup and media hashes, model manifest
+and disposable cleanup results. Stop on any unexplained difference.
+
+1. Obtain explicit permission for maintenance, close unrelated workloads safely,
+   confirm backups and reconcile holds first. Open Windows Update with
+   `Start-Process 'ms-settings:windowsupdate'` and install the supported
+   [December security update](https://support.microsoft.com/en-us/servicing/os/windows-11/2026/12/kb5135566-windows-11-24h2-25h2-26h2-security-update)
+   26300.10248 or superseding security build. Verify the existing
+   [stable 3.0.5](https://github.com/microsoft/WSL/releases/tag/3.0.5) or a supported
+   successor, plus effective kernel backports. No WSL reinstall is needed.
+   Use the signed Windows installer
+   and checksum from [Docker Desktop 4.103.0 or later](https://docs.docker.com/desktop/release-notes/).
+   CVE-2026-112917 (AF_VSOCK bypass) requires the Desktop fix **and** WSL
+   3.0.3+. Assess potential credential exposure per the historical host table.
+   Reboots and engine restarts also require permission.
+2. Review the laptop OEM and [NVIDIA](https://www.nvidia.com/en-us/drivers/)
+   advisories for the exact GeForce branch. The two R610 thresholds below are
+   met. [December bulletin 5950](https://github.com/NVIDIA/product-security/blob/main/2026/5950/5950.md)
+   lists Linux driver products for CVE-2026-65152, not this Windows GeForce
+   driver. This does not clear later advisories, WSL device ioctls or host
+   libraries. Never install a Linux display driver into WSL. No driver change
+   without approval. Require a dedicated session and documented residual risk.
+3. After approved maintenance only, recheck versions, trusted daemon and
+   passthrough. Use the cached NVIDIA CUDA 12.6.3 base Ubuntu 24.04 index below
+   after checking its AMD64 manifest
+   `sha256:6b3201183858bad08441837f5a5efc2c75290135cc25fcc87d9ff763190cfd09`.
+   Stop on any mismatch. This diagnostic tests device visibility only.
+
+```powershell
+Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' | Select-Object DisplayVersion,CurrentBuild,UBR
+wsl.exe --version
+(Get-Item "$env:ProgramFiles\Docker\Docker\Docker Desktop.exe").VersionInfo.FileVersion
+$pipe = 'npipe:////./pipe/dockerDesktopLinuxEngine'
+docker --host $pipe info --format '{{.ServerVersion}} {{.KernelVersion}}'
+if ($LASTEXITCODE) { throw 'Engine unavailable' }
+nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+if ($LASTEXITCODE) { throw 'Host GPU unavailable' }
+$cuda = 'docker.io/nvidia/cuda@sha256:c87e78933f4c16e3272123bf2f75537306596d0fbaa395a29696a22786e5ee0e'
+$diag = 'mp-cuda-check-' + [guid]::NewGuid().ToString('N')
+docker --host $pipe run --name $diag --pull=never --platform linux/amd64 --rm --network none --read-only `
+  --cap-drop ALL --security-opt no-new-privileges --user 65532:65532 --gpus device=0 `
+  --pids-limit 64 --memory 512m --cpus 1 --entrypoint nvidia-smi $cuda `
+  --query-gpu=name,driver_version,memory.total --format=csv,noheader
+if ($LASTEXITCODE) { throw 'Diagnostic failed. Reconcile the named container.' }
+$left = docker --host $pipe container ls -aq --filter "name=^/$diag$"
+if ($LASTEXITCODE -or $left) { throw 'Removal unconfirmed' }
+```
+
+4. Repeat offline verification and CPU sandbox regressions. Require a fresh
+   pre-load boundary check under the actual restricted identity within approved
+   scope. Resolve remaining findings or obtain documented dispositions. Stop
+   on an uncertain exit and preserve holds. Never use a diagnostic to infer
+   successful containment or inference.
+5. Follow **Browser-only handoff** below, steps 1–9, using the new IDs above.
+   Only the distinct independent security reviewer and project owner may decide.
+   Require new identities for the disposable resources, the reviewed UI and
+   certificate hashes, current host and cluster bindings, one English 1:1 private
+   draft, one attempt, no retries and no publication. Never use the backend-only
+   signature scope. The browser launch consumes a grant even if the attempt fails.
+   Do not use the operator run command until all gates pass.
+
+## Historical Stage 3E candidate (superseded)
 
 | Artifact or contract | Exact identity |
 | --- | --- |

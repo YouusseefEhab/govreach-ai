@@ -1,0 +1,37 @@
+# Rebase the verified CUDA payload without reinstalling wheels or starting Python.
+# "patches" is a separate local BuildKit context containing only the three debs.
+FROM marketpilot-stage3c-gpu@sha256:0b14f641a5e0579d7e2ed1a28c2ab1fda4e47be3c64242d2c8576743808522b0 AS frozen
+FROM marketpilot-stage3c-fake@sha256:73eed53183379d02ac91ee09557bf27024408bd94a21a0a41258cb4af0525c73 AS patched
+USER 0:0
+RUN --network=none --mount=type=bind,from=patches,target=/patches,ro \
+    printf '%s\n' \
+    '23a6f8a774d5dceda5f759b4ecdcdd652dfbefbf8271912e6a7ab0ee3250dc75  /patches/libzstd1.deb' \
+    '3fb067d6e9491eb88024ed12f2356394c1ae60e6da50291830ec9bccb28bd798  /patches/login.defs.deb' \
+    '35deae8ce611c865bc9fc88120d9e4eaa93e001324a1db8403adfec280ce693b  /patches/passwd.deb' \
+    '999f1489ec3e42ce17d4217161b2dbf9f26c7169b632a7470cfdff0858a98038  model_manifest.json' \
+    | sha256sum -c - && \
+    DEBIAN_FRONTEND=noninteractive dpkg -i /patches/libzstd1.deb /patches/login.defs.deb /patches/passwd.deb && \
+    test -z "$(dpkg --audit)" && \
+    test "$(dpkg-query -W -f='${Version}' libzstd1)" = '1.5.7+dfsg-1+deb13u1' && \
+    test "$(dpkg-query -W -f='${Version}' passwd)" = '1:4.17.5-0+deb13u1' && \
+    test "$(dpkg-query -W -f='${Version}' login.defs)" = '1:4.17.5-0+deb13u1' && \
+    rm -r /usr/local/lib/python3.12/ensurepip /usr/local/lib/python3.12/site-packages/pip \
+          /usr/local/lib/python3.12/site-packages/pip-25.0.1.dist-info && \
+    rm /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.12
+
+# Ship no layer containing the superseded packages. Root is build-only.
+FROM scratch AS gpu
+COPY --from=patched / /
+COPY --link --from=frozen /opt/dependencies /opt/dependencies
+COPY --from=frozen /opt/marketpilot/linux-amd64-cu126.lock.json /opt/marketpilot/
+ENV PATH=/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LANG=C.UTF-8 PYTHON_VERSION=3.12.16 \
+    HOME=/scratch TMPDIR=/scratch XDG_CACHE_HOME=/scratch \
+    HF_HOME=/scratch/hf HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 \
+    TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+LABEL org.marketpilot.stage3b.profile=gpu org.marketpilot.stage3b.boundary=stage3c-landlock \
+      org.marketpilot.stage3b.lock=5d71b9f803d7b922147c35c635d3d6c801d472e52595a8bd7953ab2f1dcbdbf8
+WORKDIR /opt/marketpilot
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/python", "-IB", "/opt/marketpilot/runtime.py"]
