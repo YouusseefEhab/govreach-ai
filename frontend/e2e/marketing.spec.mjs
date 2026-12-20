@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 
 const campaignsPath = '/api/v1/campaigns'
@@ -439,6 +440,67 @@ async function useLegacyCreativeList(page) {
   await expect(page.getByText('Advanced review requires the current backend.', { exact: false })).toBeVisible()
   await expect(button(page, 'Inspect version')).toHaveCount(0)
 }
+
+test('approved campaign copy and image lead to a separate private video review', async ({ page, request }, info) => {
+  test.skip(process.env.MARKETPILOT_TEST_VIDEO !== '1', 'requires the pinned FFmpeg sandbox')
+  test.setTimeout(90_000)
+  await signIn(page, 'creative-owner')
+  await selectBusiness(page)
+  await createCampaign(page, 'Weekend pastry pickup')
+  await generate(page, () => button(page, 'Generate draft').click(), {})
+  const english = page.locator('.pkg[dir="ltr"]')
+  await button(english, 'Approve').click()
+  await expect(english.getByText('Approved', { exact: true })).toBeVisible()
+  await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }))
+  await page.screenshot({ fullPage: true, path: info.outputPath('01-synthetic-campaign.png') })
+  await button(page, 'Creative').click()
+  const campaign = campaignPath(page)
+  const [plan] = await Promise.all([
+    responseFor(page, 'POST', campaign + '/creative-plans'), button(page, 'Save creative plan').click(),
+  ])
+  expect((await plan.json()).english_video_copy_available).toBe(true)
+  async function render(action) {
+    const [queued] = await Promise.all([responseFor(page, 'POST', campaign + '/creative-jobs'), button(page, action).click()])
+    expect(queued.status()).toBe(202)
+    const step = await request.post('/__e2e/creative/step', { headers: { 'X-MarketPilot-E2E': token } })
+    expect(await step.json()).toMatchObject({ processed: true })
+    return queued.request().postDataJSON()
+  }
+  await render('Generate AI Image')
+  const image = page.locator('.creative__variant').filter({ has: page.locator('img') })
+  await expect(image).toContainText('Simulated AI image', { timeout: 12_000 })
+  await expect(image).toContainText('Draft')
+  await expect.poll(() => image.locator('img').evaluate((img) => img.naturalWidth)).toBeGreaterThan(0)
+  const asset = (await image.locator('img').getAttribute('src')).split('/').at(-2)
+  await image.screenshot({ path: info.outputPath('02-simulated-image.png') })
+  await button(image, 'Approve').click()
+  await expect(image).toContainText('Approved')
+  await page.getByLabel('Creative format').selectOption('video')
+  await page.getByLabel('Duration (seconds)').fill('10')
+  await page.getByLabel('Reference image').selectOption(asset)
+  expect(await render('Queue video')).toMatchObject({ input_asset_id: asset, duration_seconds: 10 })
+  const movie = page.locator('.creative__variant').filter({ has: page.locator('video') })
+  await expect(movie).toContainText('Draft', { timeout: 12_000 })
+  const video = movie.locator('video')
+  await expect.poll(() => video.evaluate((v) => v.duration)).toBe(10)
+  await video.scrollIntoViewIfNeeded()
+  await video.evaluate((v) => { v.currentTime = 6; return v.play() })
+  await expect.poll(() => video.evaluate((v) => !v.seeking && v.currentTime >= 7)).toBe(true)
+  await video.evaluate((v) => v.pause())
+  const url = await video.getAttribute('src')
+  expect((await request.get(url)).status()).toBe(401)
+  const media = await page.request.get(url)
+  expect(media.status()).toBe(200)
+  expect(media.headers()).toMatchObject({ 'content-type': 'video/mp4', 'cache-control': 'no-store' })
+  await writeFile(info.outputPath('synthetic-reference-video.mp4'), await media.body())
+  await movie.screenshot({ path: info.outputPath('03-video-draft.png') })
+  await button(movie, 'Approve').click()
+  await expect(movie).toContainText('Approved')
+  await expect(image).toContainText('Approved')
+  await page.locator('.creative__previews').screenshot({ path: info.outputPath('04-test-owner-review.png') })
+  await signOut(page)
+  expect((await page.request.get(url)).status()).toBe(401)
+})
 
 test('Arabic synthetic video plays and seeks over private HTTPS ranges', async ({ page, request }) => {
   test.skip(process.env.MARKETPILOT_TEST_VIDEO !== '1', 'requires the pinned FFmpeg sandbox')

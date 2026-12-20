@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+from queue import Queue
 import re
 from threading import Event, Lock
 from time import monotonic, time
@@ -40,17 +41,26 @@ def seed(engine, grant, password_hash):
         business = Business(id=grant.business, display_name="Synthetic Bakery")
         db.add(Membership(user=user, business=business, role="owner"))
         db.flush()
+        language = "both" if grant.includes_video else "english"
         db.add(Campaign(id=grant.campaign, business_id=grant.business, campaign_type="marketing", domain="marketing",
-                        title="Synthetic pastry box", business_name=business.display_name, language="english",
+                        title="Synthetic pastry box", business_name=business.display_name, language=language,
                         offer_summary="Pastry box for pickup", objective="Show the pastry box",
                         target_audience="Synthetic visitors", status="draft", channels=[]))
         db.flush()
         plan = grant.plan
+        snapshot = {"version": 2, "theme": "blue", "locale": language, "business_name": business.display_name,
+                    "offer": "Pastry box for pickup", "objective": "Show the pastry box",
+                    "audience": "Synthetic visitors", "brief": ""}
+        if grant.includes_video:
+            # Both signers review these fixed strings with the commit. No browser-provided copy.
+            snapshot.update(
+                video_english_copy=creative.validate_copy("A box of pastries", "Order yours for pickup at Synthetic Bakery.", rtl=False),
+                arabic_copy=creative.validate_arabic_copy("علبة معجنات", "اطلب علبتك واستلمها من Synthetic Bakery."),
+                arabic_copy_source="editor",
+            )
         db.execute(plans.insert().values(
             id=plan, revision=1, author_id=grant.operator, business_id=grant.business, campaign_id=grant.campaign,
-            snapshot={"version": 2, "theme": "blue", "locale": "english", "business_name": business.display_name,
-                      "offer": "Pastry box for pickup", "objective": "Show the pastry box",
-                      "audience": "Synthetic visitors", "brief": ""}, created_at=datetime.now(timezone.utc),
+            snapshot=snapshot, created_at=datetime.now(timezone.utc),
         ))
         return plan
 
@@ -108,24 +118,42 @@ def claim(engine, grant, plan, launched, nonce):
                          plan=job["plan_id"], job=job["id"], fence=job["fence"], nonce=nonce, attempt=job["attempt"])
 
 
-def admission(grant, plan, adapter, original, start):
+def admission(grant, plan, adapter, original, start, start_video=None):
     mutex = Lock()
-    used = False
+    image_job = None
+    video_used = False
 
     def admit(db, tenant, campaign, options, key, *, retry_of=None):
-        nonlocal used
+        nonlocal image_job, video_used
         if (tenant.business_id != grant.business or tenant.user_id != grant.operator or campaign.id != grant.campaign
-                or options.plan_id != plan or options.locale != "en" or options.ratio != "1:1"
-                or any(v is not None for v in (options.duration_seconds, options.input_asset_id,
-                                              options.revision_request_id, retry_of))):
+                or options.plan_id != plan or options.ratio != "1:1"
+                or options.revision_request_id is not None or retry_of is not None):
             raise HTTPException(403, "Outside approved browser scope")
         with mutex:
             grant.check()
-            if used:
+            if options.duration_seconds is not None:
+                if (not grant.includes_video or start_video is None or image_job is None
+                        or options.duration_seconds != 10 or options.locale not in ("en", "ar-EG")
+                        or options.input_asset_id is None):
+                    raise HTTPException(403, "Outside approved video scope")
+                if video_used:
+                    raise HTTPException(409, "Single video already submitted")
+                if not db.scalar(select(variants.c.id).where(
+                    *creative.scoped(variants, grant.business, grant.campaign), variants.c.job_id == image_job,
+                    variants.c.asset_id == options.input_asset_id, variants.c.review_status == "approved",
+                )):
+                    raise HTTPException(403, "Approved source image required")
+                record = original(db, tenant, campaign, options, key)
+                video_used = True
+                start_video(record["id"])
+                return record
+            if options.locale != "en" or options.input_asset_id is not None:
+                raise HTTPException(403, "Outside approved image scope")
+            if image_job is not None:
                 raise HTTPException(409, "Single attempt already submitted")
             record = original(db, tenant, campaign, options, key, container=adapter)
-            used = True
-            start(record["id"])
+            image_job = record["id"]
+            start(image_job)
             return record
 
     return admit
@@ -150,6 +178,7 @@ def test_single_browser_draft(monkeypatch, provider):
     url = postgres_test_url()
     store = LocalAssetStore(grant.media)
     monkeypatch.setattr(settings, "creative_demo_enabled", True)
+    monkeypatch.setattr(settings, "creative_video_enabled", grant.includes_video)
     monkeypatch.setattr(settings, "creative_storage_root", grant.media)
     retain = True
     with isolated_postgres_schema(preflight=proof, retain=lambda: retain) as (_, engine):
@@ -164,7 +193,7 @@ def test_single_browser_draft(monkeypatch, provider):
                 yield db
 
         monkeypatch.setitem(app.dependency_overrides, get_db, database)
-        launched = Event()
+        launched = Queue(maxsize=2)
 
         class BrowserAdapter(GpuTestContainerAdapter):
             def _assert_review(self):
@@ -177,22 +206,32 @@ def test_single_browser_draft(monkeypatch, provider):
             @contextmanager
             def _execution(self, docker, nonce):
                 with super()._execution(docker, nonce) as execution:
-                    claim(engine, grant, plan, job, nonce)
+                    claim(engine, grant, plan, image_job, nonce)
                     yield execution
 
         with _verified_stage(proof, url, a.root, deadline, model) as (copy, review, adapters):
+            def metrics(event, values):
+                if event == "sandbox":
+                    filters, apparmor, landlock = values
+                    print(f"Pre-load isolation: seccomp_filters={filters} apparmor={apparmor} landlock_abi={landlock}", flush=True)
+                elif event in ("loaded", "image"):
+                    ms, allocated, reserved, device = values
+                    print(f"{event}: ms={ms} peak_allocated_bytes={allocated} peak_reserved_bytes={reserved} "
+                          f"device_sample_max_bytes={device}", flush=True)
+                elif event == "removed":
+                    print(f"GPU container removed: exit={values[0]} oom={values[1]}", flush=True)
+
             adapter = BrowserAdapter(REAL_CONTAINER_CANDIDATE, grant.business, review, proof, url, a.path,
-                                     a.root, copy, deadline)
+                                     a.root, copy, deadline, observe=metrics)
             adapters.append(adapter)
-            job = future = None
+            image_job = None
 
             def start(ident):
-                nonlocal job, future
-                job = ident
-                future = pool.submit(creative.process_one, engine, store, checkpoint=checkpoint, container=adapter)
-                launched.set()
+                nonlocal image_job
+                image_job = ident
+                launched.put_nowait(ident)
 
-            monkeypatch.setattr(creative, "admit", admission(grant, plan, adapter, creative.admit, start))
+            monkeypatch.setattr(creative, "admit", admission(grant, plan, adapter, creative.admit, start, launched.put_nowait))
             if read_browser(a.path) != grant:
                 raise ValueError("Browser grant changed")
             with ThreadPoolExecutor(max_workers=1) as pool, serve_loopback(
@@ -200,20 +239,27 @@ def test_single_browser_draft(monkeypatch, provider):
                 monkeypatch, port=18443,
             ) as origin:
                 print("Disposable private browser ready at", origin, flush=True)
-                if not launched.wait(max(0, deadline - monotonic())) or not future.result():
-                    raise RuntimeError("No completed worker attempt")
-                with engine.connect() as db:
-                    if adapter.pending or db.scalar(select(reservations.c.id).where(creative.ACTIVE_LOCAL_IMAGE_SLOT)):
-                        raise RuntimeError("Preserve unresolved container and reservation")
-                    status = db.scalar(select(jobs.c.state).where(jobs.c.id == job))
-                if status != "completed":
-                    raise RuntimeError("No draft produced. Preserve evidence for reconciliation.")
-                # A decision must come through the existing owner-only review endpoint.
-                while monotonic() < deadline:
+                for index in range(2 if grant.includes_video else 1):
+                    job = launched.get(timeout=max(0, deadline - monotonic()))
+                    checkpoint("before_worker")
+                    # Only the first task receives an inference adapter. FFmpeg runs after review.
+                    worker = adapter if index == 0 else None
+                    if not pool.submit(creative.process_one, engine, store, checkpoint=checkpoint, container=worker).result():
+                        raise RuntimeError("No completed worker attempt")
                     with engine.connect() as db:
-                        decision = db.execute(select(variants.c.review_status)).scalar_one()
-                    if decision != "draft":
-                        retain = False
-                        return
-                    Event().wait(1)
-                raise TimeoutError("No manual review received")
+                        if adapter.pending or db.scalar(select(reservations.c.id).where(creative.ACTIVE_LOCAL_IMAGE_SLOT)):
+                            raise RuntimeError("Preserve unresolved container and reservation")
+                        if db.scalar(select(jobs.c.state).where(jobs.c.id == job)) != "completed":
+                            raise RuntimeError("No draft produced. Preserve evidence for reconciliation.")
+                    while monotonic() < deadline:
+                        with engine.connect() as db:
+                            decision = db.execute(select(variants.c.review_status).where(variants.c.job_id == job)).scalar_one()
+                        if decision != "draft":
+                            break
+                        Event().wait(1)
+                    else:
+                        raise TimeoutError("No manual review received")
+                    print(f"Owner review: {decision}", flush=True)
+                    if decision != "approved":
+                        break
+                retain = False

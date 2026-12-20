@@ -15,6 +15,7 @@ from .bundle import _json, _regular
 DOMAIN = b"marketpilot.browser.gpu.v1\n"
 SCOPE = "stage4b-disposable-https-owner-only"
 CASE = "one-english-square-draft"
+VIDEO_CASE = "one-approved-source-square-video-10s-en-or-ar-EG"
 REVIEWERS: dict[str, str] = {}
 OWNERS: dict[str, str] = {}
 FIELDS = base.FIELDS | {"media_root", "media_id", "business_id", "campaign_id", "operator_id",
@@ -62,6 +63,10 @@ class BrowserGrant:
     plan: UUID
     request_nonce: UUID
 
+    @property
+    def includes_video(self):
+        return self.approval.cases == (CASE, VIDEO_CASE)
+
     def check(self):
         self.approval.assert_current()
         if base.isolation_id(self.media) != self.media_id:
@@ -96,7 +101,7 @@ class BrowserGrant:
 def read_browser(path):
     raw, data = base._authenticate(path, FIELDS, DOMAIN, REVIEWERS, OWNERS)
     ids = [data[k] for k in ("business_id", "operator_id", "plan_id", "request_nonce", "approval_id")]
-    if (data["scope"] != SCOPE or data["cases"] != [CASE] or data["origin"] != ORIGIN
+    if (data["scope"] != SCOPE or data["cases"] not in ([CASE], [CASE, VIDEO_CASE]) or data["origin"] != ORIGIN
             or type(data["max_attempts"]) is not int or data["max_attempts"] != 1
             or type(data["campaign_id"]) is not int or not 0 < data["campaign_id"] < 2**31
             or not all(base._uuid(i) for i in ids) or len(set(ids)) != len(ids) or "0"*32 in ids):

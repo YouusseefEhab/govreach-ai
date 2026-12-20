@@ -3,6 +3,7 @@
 import base64
 from datetime import timedelta, timezone
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from time import monotonic
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
+from PIL import Image
 from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -650,7 +652,14 @@ def _render_local_image(bind, claim, snapshot, container):
         background = render_fake(request, active, deadline)
     else:
         background = _render_container(bind, claim, request, container)
-    return compose_creative(snapshot, claim["locale"], claim["ratio"], None, background=background)
+    composed = compose_creative(snapshot, claim["locale"], claim["ratio"], None, background=background)
+    if container is None or container.profile.mode != "gpu" or claim["ratio"] != "1:1":
+        return composed
+    # Keep the pinned compositor unchanged. A native-size square fits the 1 MiB video reference cap.
+    output = BytesIO()
+    with Image.open(BytesIO(composed), formats=["PNG"]) as image:
+        image.resize(background.size, Image.Resampling.LANCZOS).save(output, "PNG")
+    return output.getvalue()
 
 
 def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _stage: None, *,

@@ -66,8 +66,8 @@ def signed(gpu_module, monkeypatch, tmp_path):
         path.write_text(json.dumps(dict(payload=payload, signatures=signatures)), encoding="ascii")
         return path
 
-    def launch():
-        grant = browser.read_browser(issue())
+    def launch(**changes):
+        grant = browser.read_browser(issue(**changes))
         token = token_hex(32)
         base.consume(grant.approval, token, time()+600)
         monkeypatch.setenv("MARKETPILOT_STAGE3E_WATCHDOG_TOKEN", token)
@@ -160,10 +160,14 @@ def test_launcher_burns_before_child_failure(signed, monkeypatch):
         browser_run.verify(path)
 
 
-def test_browser_private_case_fake_only(signed, monkeypatch, test_engine, store):
+@pytest.mark.parametrize("video_locale", [None, "en", "ar-EG"])
+def test_browser_private_case_fake_only(signed, monkeypatch, test_engine, store, video_locale):
     import browser_gpu_case as case
 
-    grant = signed.launch()
+    cases = [signed.browser.CASE] + ([signed.browser.VIDEO_CASE] if video_locale else [])
+    grant = signed.launch(cases=cases)
+    assert grant.includes_video == bool(video_locale)
+    monkeypatch.setattr(settings, "creative_video_enabled", grant.includes_video)
     password = token_hex(24)
     plan = case.seed(test_engine, grant, hash_password(password))
     monkeypatch.setattr(settings, "auth_trusted_origin", case.ORIGIN)
@@ -189,7 +193,9 @@ def test_browser_private_case_fake_only(signed, monkeypatch, test_engine, store)
         options = {"plan_id": str(plan), "locale": "en", "ratio": "1:1"}
         assert queue(client, path, options).status_code == 403
         client.headers["X-CSRF-Token"] = response.json()["csrf_token"]
-        assert client.get(path+"-plans").json()[0]["id"] == str(plan)
+        [plan_data] = client.get(path+"-plans").json()
+        assert plan_data["id"] == str(plan)
+        assert plan_data["english_video_copy_available"] == bool(video_locale)
         if test_engine.dialect.name != "postgresql":
             return
         with test_engine.connect() as conn:
@@ -210,7 +216,8 @@ def test_browser_private_case_fake_only(signed, monkeypatch, test_engine, store)
                 return BackgroundFrame(b"\x22"*RGB_BYTES)
 
         fake = Fake()
-        monkeypatch.setattr(creative, "admit", case.admission(grant, plan, fake, creative.admit, started.append))
+        videos = []
+        monkeypatch.setattr(creative, "admit", case.admission(grant, plan, fake, creative.admit, started.append, videos.append))
         assert queue(client, path, dict(options, ratio="9:16")).status_code == 403
         assert queue(client, path, options).status_code == 202
         assert queue(client, path, options).status_code == 409
@@ -219,7 +226,31 @@ def test_browser_private_case_fake_only(signed, monkeypatch, test_engine, store)
         [draft] = client.get(path+"-variants").json()
         assert draft["review_status"] == "draft"
         media = f"/api/v1/businesses/{grant.business}/creative-assets/{draft['asset_id']}/media"
-        assert client.get(media).content.startswith(b"\x89PNG")
+        png = client.get(media).content
+        assert png.startswith(b"\x89PNG") and len(png) <= 1024**2
+        assert int.from_bytes(png[16:20], "big") == int.from_bytes(png[20:24], "big") == 512
+        video = dict(options, duration_seconds=10, locale=video_locale or "en", input_asset_id=draft["asset_id"])
+        assert queue(client, path, video).status_code == 403
         result = client.patch(path+f"-variants/{draft['id']}/review",
                               json={"decision": "approved", "expected_version": draft["review_version"]})
         assert result.status_code == 200
+        if not video_locale:
+            assert queue(client, path, video).status_code == 403
+            assert not videos
+            return
+        for change in ({"input_asset_id": None}, {"input_asset_id": str(uuid4())}, {"duration_seconds": 11}):
+            assert queue(client, path, {**video, **change}).status_code == 403
+        assert queue(client, path, video).status_code == 202
+        assert queue(client, path, video).status_code == 409
+        assert queue(client, path, options).status_code == 409
+        assert len(started) == len(videos) == 1
+        if os.environ.get("MARKETPILOT_TEST_VIDEO") != "1":
+            return
+        assert creative.process_one(test_engine, store)
+        movie, image = client.get(path+"-variants").json()
+        assert movie["review_status"] == "draft" and image["review_status"] == "approved"
+        movie_url = media.replace(draft["asset_id"], movie["asset_id"])
+        assert client.get(movie_url, headers={"Range": "bytes=0-15"}).status_code == 206
+        review = path + f"-variants/{movie['id']}/review"
+        assert client.patch(review, json={"decision": "approved", "expected_version": 1}).status_code == 409
+        assert client.patch(review, json={"decision": "approved", "expected_version": 0}).status_code == 200

@@ -6,7 +6,7 @@ own approval record. The current application and demo have no real GPU route.
 
 ## Stage 4B.3 candidate — BLOCKED, NON-AUTHORIZING
 
-Built and scanned on 2026-12-16, evidence reviewed on 2026-12-18. The following
+Built on 2026-12-16, rescanned on 2026-12-18, reviewed on 2026-12-20. The following
 IDs supersede the old hardware candidate for **all new** decisions. The historical
 Stage 3E and 4B.2 evidence below does not clear this build. Never carry a signature
 forward. Stage 4B.2 commit `6933bb9ab3542ebc00078d2bc3d72e15033e8cc1` predates
@@ -119,7 +119,7 @@ these ten new rows. All ten belong to layer 0 of the final filesystem.
   requires the SQLite shell's .recover command. No shell binary is present.
   The sqlite3 directory is Python's library. Recheck runtime mounts and bundled
   implementations before closing any finding.
-* **Present, disposition required.** perl-base ships File::Path 2.18, below
+* **Present, restricted-path assessment below.** perl-base ships File::Path 2.18, below
   2.21. CVE-2026-139841, 139842, 139843 and 139845 cover file permission
   changes, resource exhaustion and blocking operations. The application has no
   intended Perl invocation, user-selected paths or writable shared directory.
@@ -133,6 +133,51 @@ these ten new rows. All ten belong to layer 0 of the final filesystem.
   Zstandard 124851 or shadow 135901 recurrence. The new feed adds findings
   without changing image bytes. No waiver, driver or native library clearance
   follows from these results. Refresh again on expiry or material changes.
+
+### Technical disposition for this immutable profile only (2026-12-18)
+
+This assessment covers one synthetic browser request at the image and profile
+IDs above. It grants no approval. Reopen on any change to image, entrypoint,
+mounts, initialization, model inputs or sandbox. Do not generalize to build
+tools, an interactive shell or another workload.
+
+* **Module::Load, affected component absent.** CVE-2026-151128 and
+  CVE-2026-151129 match the Debian source package. Case-insensitive inventory
+  search of all 30,620 paths and 502 link targets found no Module/Load.pm
+  or libperl. No .par, .zip, .whl or .jar members by suffix. Rehashed 12,098
+  Python sources and 928 ELF files in the four-layer inventory and searched
+  their bytes for Module/Load.pm, package Module::Load;, libperl.so,
+  File::Path and /usr/bin/perl. Zero matches. No basis for a rebuild solely
+  for either critical match. Static searches cannot exclude renamed, embedded
+  or dynamically supplied code. Verify actual mounts before loading.
+* **File::Path, affected code present, no reachable call identified.**
+  /usr/lib/x86_64-linux-gnu/perl-base/File/Path.pm is 2.18, SHA-256
+  `5ed8eb2a8f5f1c3d40caec1f3104174880f8c653f87daa9927facaaa8e0cc9e5`.
+  The [four advisories](https://www.openwall.com/lists/oss-security/2026/12/14/19)
+  require Perl make_path or remove_tree. The Python entrypoint accepts two
+  category bytes and a bounded seed, no pathname. No Perl call in the four
+  packaged Python sources. Before inference imports, runtime.py serve calls
+  boundary.py prove_boundary. The [Landlock](https://docs.kernel.org/userspace-api/landlock.html)
+  ruleset handles EXECUTE without granting it, including under /usr. The
+  root and model are read-only, scratch is private, bounded and noexec.
+  These restrictions apply after confinement and do not prevent arbitrary
+  in-process interpretation. Treat this as mitigated only for that fixed
+  path, subject to independent confirmation of startup and containment.
+  No risk acceptance recorded. If a Perl path exists or the reviewer requires
+  elimination, use a signed Debian fix or remove the dependency in a fresh
+  candidate. Reverify the image, rescan and bind a new profile and decision.
+* **SQLite, library present.** No shell. The other library matches include
+  FTS, R-Tree, sessions, changesets and SQL parsing. No SQL, database file,
+  extension selection or user storage enters the inference protocol. Keep
+  transitive library use in scope. The operator's host replay ledger is a
+  separate component outside this image.
+* **CPython and native residuals.** The Windows tar-filter finding 107784
+  is platform-inapplicable here. No mail, HTTP cookie, certificate retrieval,
+  user-selected resource, base64 request or archive extraction interface.
+  Recheck transitive calls and branch backports before accepting the other
+  matches. Fixed frame sizes alone do not rule out C++ aligned-allocation
+  or heap operations in PyTorch. Retain the native findings below for
+  independent review. File scans do not cover the host driver.
 
 ### Fixed-date comparison and residual exposure
 
@@ -188,62 +233,83 @@ Neither counts nor severity ratings establish runtime reachability.
   changed (libzstd and 22 shadow tools). Directory coverage cannot attest driver
   mounts, dynamic linkage, Linux link behavior or absence of vulnerabilities.
 
+#### CPython 3.12.16 triage, 2026-12-20
+
+The following assessment concerns the Linux inference container only.
+These CVE records describe input requirements. A fix listed for a different
+branch does not establish a backport. Require independent review of indirect
+calls during model imports before accepting a constrained-path disposition.
+
+| CVE records | Relevant boundary for this attempt |
+| --- | --- |
+| [2026-107784](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/107xxx/CVE-2026-107784.json) | Windows tar extraction behavior does not apply inside the Linux image. |
+| [2026-115791](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/115xxx/CVE-2026-115791.json), [2026-3479](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/3xxx/CVE-2026-3479.json) | No archive CLI invoked or client-supplied package path. The pkgutil entry is disputed. Keep imports and resource names fixed. |
+| [2025-12781](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2025/12xxx/CVE-2025-12781.json), [2026-3446](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/3xxx/CVE-2026-3446.json) | Binary request framing accepts no base64 strings. Verify any dependency metadata decoding remains limited to the pinned files. |
+| [2025-15366](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2025/15xxx/CVE-2025-15366.json), [2025-15367](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2025/15xxx/CVE-2025-15367.json), [2026-115559](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/115xxx/CVE-2026-115559.json) | No IMAP or POP commands, sessions or STARTTLS traffic. |
+| [2026-103995](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/103xxx/CVE-2026-103995.json), [2026-124249](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/124xxx/CVE-2026-124249.json), [2026-16052](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/16xxx/CVE-2026-16052.json), [2026-6019](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/6xxx/CVE-2026-6019.json) | No HTTP response parser, cookie handling or script output in the protocol. Preserve offline-only loading. |
+| [2026-116566](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/116xxx/CVE-2026-116566.json), [2026-19552](https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/19xxx/CVE-2026-19552.json) | No caller-chosen hostname, port or certificate request. Deny connections before loading dependencies. |
+
 ### Host clearance and the single browser attempt
 
-**NO-GO, 2026-12-18.** Rechecked Windows 11 26H2 26300.10075, Docker Desktop
-4.87.0.236836, Engine 29.7.2 and GeForce RTX 3060 Laptop 6144 MiB R610 610.60.
-WSL is now 3.0.5.0 with kernel 6.18.58.1-1. The running engine reports
-6.18.58.1-microsoft-standard-WSL2. The older 4B.2 kernel observations are
-historical. The two image IDs, their 10 and 4 ordered diff IDs, non-root users,
-entrypoints, boundary labels and all six previous raw report hashes matched.
-The CPU-only suite passed 24 tests with five skips, including isolation and
-confirmed container removal. The focused backend suite passed 147 with 22 skips.
-Neither suite validates GPU access. No host maintenance or CUDA test performed.
+**2026-12-20. Host maintenance passed. Real inference remains blocked.**
+The December 18 scan above remains the last vulnerability snapshot. The
+December 15 host table below is historical. No new runtime or driver was
+installed for this review.
 
-**Preservation prerequisite.** The operator identified the original PG16
-engine as Docker Desktop Hyper-V. The WSL2 engine does not show the original
-container or volume. A context name alone cannot distinguish those backends.
-A running PG17 workload must not be assumed to replace it.
-Do not run Compose up/down, restore into a live instance, switch engines or
-restart anything to resolve this discrepancy. Retain the private backup and
-media fingerprints outside Git. The three pre-switch PG16 dump headers match
-the expected database names. The globals export exists. The operator reported
-three successful hash comparisons on December 11. No reference sidecar was
-present alongside the dumps and no restore is attested. The Hyper-V disk
-could not be independently checked. This does not establish recoverability
-or coverage of recent changes. Require
-operator confirmation of current, restorable backups and a maintenance window.
-Follow [Docker's backup procedure](https://docs.docker.com/desktop/settings-and-maintenance/backup-and-restore/)
-for protected off-engine volume data and image exports. Never copy a running VHDX.
-Keep current and superseded images by ID, including their index descriptors,
-and preserve evidence outside temporary storage. After maintenance compare
-the same engine, volumes, image IDs, backup and media hashes, model manifest
-and disposable cleanup results. Stop on any unexplained difference.
+| Check | Observed on the maintained host | Scope |
+| --- | --- | --- |
+| Windows 11 26H2 | [KB5143579](https://support.microsoft.com/en-us/servicing/os/windows-11/2026/12/kb5143579-windows-11-24h2-25h2-26h2-security-update), build 26300.10251 | Servicing and recovery checks passed. |
+| Docker Desktop / Engine | [4.103.0](https://docs.docker.com/desktop/release-notes/) build 249122 / 29.10.2 | Signed Windows installer matched [vendor SHA-256](https://desktop.docker.com/win/main/amd64/249122/checksums.txt) `f4466956220afa71a3faaba6ee37b695dba9ec5e26f8e59081556f107dd9f81a`. |
+| WSL2 | [3.0.5.0](https://github.com/microsoft/WSL/releases/tag/3.0.5), kernel 6.18.58.1-1, effective engine 6.18.58.1-microsoft-standard-WSL2 | Meets Docker's 3.0.3 minimum for its CVE-2026-112917 fix. Version checks alone cannot establish every kernel backport. |
+| GeForce RTX 3060 Laptop | 6144 MiB, Windows R610 610.60 | Device 0 matched from the host and pinned CUDA diagnostic. Diagnostic removed. No inference or model load. |
+| Runtime | Four ordered diff IDs match stage4b3-scan.json, linux/amd64, 65532:65532 | Profile, manifest, lock and 15 cached model files reverified. Original and replacement images preserved. |
 
-1. Obtain explicit permission for maintenance, close unrelated workloads safely,
-   confirm backups and reconcile holds first. Open Windows Update with
-   `Start-Process 'ms-settings:windowsupdate'` and install the supported
-   [December security update](https://support.microsoft.com/en-us/servicing/os/windows-11/2026/12/kb5135566-windows-11-24h2-25h2-26h2-security-update)
-   26300.10248 or superseding security build. Verify the existing
-   [stable 3.0.5](https://github.com/microsoft/WSL/releases/tag/3.0.5) or a supported
-   successor, plus effective kernel backports. No WSL reinstall is needed.
-   Use the signed Windows installer
-   and checksum from [Docker Desktop 4.103.0 or later](https://docs.docker.com/desktop/release-notes/).
-   CVE-2026-112917 (AF_VSOCK bypass) requires the Desktop fix **and** WSL
-   3.0.3+. Assess potential credential exposure per the historical host table.
-   Reboots and engine restarts also require permission.
-2. Review the laptop OEM and [NVIDIA](https://www.nvidia.com/en-us/drivers/)
-   advisories for the exact GeForce branch. The two R610 thresholds below are
-   met. [December bulletin 5950](https://github.com/NVIDIA/product-security/blob/main/2026/5950/5950.md)
-   lists Linux driver products for CVE-2026-65152, not this Windows GeForce
-   driver. This does not clear later advisories, WSL device ioctls or host
-   libraries. Never install a Linux display driver into WSL. No driver change
-   without approval. Require a dedicated session and documented residual risk.
-3. After approved maintenance only, recheck versions, trusted daemon and
-   passthrough. Use the cached NVIDIA CUDA 12.6.3 base Ubuntu 24.04 index below
-   after checking its AMD64 manifest
-   `sha256:6b3201183858bad08441837f5a5efc2c75290135cc25fcc87d9ff763190cfd09`.
-   Stop on any mismatch. This diagnostic tests device visibility only.
+The separate CPU-container browser regression on this engine reported three
+seccomp filters, AppArmor inactive and Landlock ABI 7. All three CPU containers
+reported stop, removal and reservation release. This does not attest to the
+GPU process, host driver isolation or safety-checker execution.
+
+**Preservation.** The three historical PG16 archives and globals restored in
+a separate disposable instance. Table, row count, constraint, index and
+pg_amcheck checks passed. The original Hyper-V disk was confirmed present
+by the operator and was never mounted for this check. Snapshot recovery
+cannot attest to its current contents. Keep private evidence outside Git.
+Never switch engines or reuse an existing database for this demonstration.
+
+**Decision required before signing.** Review these paths in the fixed build.
+
+* Require independent confirmation of the Module::Load and SQLite shell
+  inventory exclusions. Treat the [File::Path](https://security-tracker.debian.org/tracker/CVE-2026-139841)
+  code and [SQLite FTS5](https://security-tracker.debian.org/tracker/CVE-2026-152923)
+  library as present. Debian still lists affected trixie sources. Verify that
+  startup, mounted inputs and transitive imports cannot invoke those paths.
+* Debian lists gcc-14 14.2.0-19 as vulnerable for
+  [102010](https://security-tracker.debian.org/tracker/CVE-2026-102010) and
+  [95619](https://security-tracker.debian.org/tracker/CVE-2026-95619).
+  Review native allocation paths, CPython branch fixes, unassigned ELF files
+  and injected driver libraries. Record per-finding evidence and disposition
+  against the restricted scan. Reject, or remediate and rebind the build,
+  if exposure cannot be bounded. No blanket exception based on synthetic input.
+* R610 meets the two Windows GeForce thresholds in the historical table.
+  [NVIDIA bulletin 5950](https://github.com/NVIDIA/product-security/blob/main/2026/5950/5950.md)
+  lists Linux products for CVE-2026-65152. Verify continued OEM support,
+  historical credential exposure and shared WSL kernel/device risk separately.
+  Require a dedicated session and the pre-load probes. Stop on unexpected
+  mounts, device selection, checker failure or uncertain cleanup.
+* The trusted signed scope includes only the fixed campaign, one image and,
+  if selected, one CPU video using the exact approved image. Review the
+  512-square postcomposition resize in backend/app/services/creative.py and
+  the one-use admission and owner decisions in backend/tests/browser_gpu_case.py.
+  The immutable container profile does not attest to the host application.
+  Bind the final application commit separately. See **Browser-only handoff**.
+
+### Read-only host checks and optional disposable diagnostic
+
+For reproduction only. The completed diagnostic tested visibility. Use only
+the cached NVIDIA CUDA 12.6.3 base Ubuntu 24.04 index below after checking
+its AMD64 manifest
+`sha256:6b3201183858bad08441837f5a5efc2c75290135cc25fcc87d9ff763190cfd09`.
+Stop on any mismatch.
 
 ```powershell
 Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' | Select-Object DisplayVersion,CurrentBuild,UBR
@@ -264,19 +330,6 @@ if ($LASTEXITCODE) { throw 'Diagnostic failed. Reconcile the named container.' }
 $left = docker --host $pipe container ls -aq --filter "name=^/$diag$"
 if ($LASTEXITCODE -or $left) { throw 'Removal unconfirmed' }
 ```
-
-4. Repeat offline verification and CPU sandbox regressions. Require a fresh
-   pre-load boundary check under the actual restricted identity within approved
-   scope. Resolve remaining findings or obtain documented dispositions. Stop
-   on an uncertain exit and preserve holds. Never use a diagnostic to infer
-   successful containment or inference.
-5. Follow **Browser-only handoff** below, steps 1–9, using the new IDs above.
-   Only the distinct independent security reviewer and project owner may decide.
-   Require new identities for the disposable resources, the reviewed UI and
-   certificate hashes, current host and cluster bindings, one English 1:1 private
-   draft, one attempt, no retries and no publication. Never use the backend-only
-   signature scope. The browser launch consumes a grant even if the attempt fails.
-   Do not use the operator run command until all gates pass.
 
 ## Historical Stage 3E candidate (superseded)
 
@@ -645,6 +698,20 @@ regressions only, never as evidence of human consent or live GPU behavior.
 
 ### Browser-only handoff — illustrative, non-authorizing
 
+**Scoped laptop MVP proposed for independent review.** The current verifier requires
+both humans to authenticate the same exact launch. A narrower operating
+policy for this laptop would review the fixed build, artifacts, host,
+sandbox and synthetic scope once, then allow a single expiring owner-signed
+launch inside that review. This reduces repeat coordination but removes
+independent inspection of late-bound resources if the reviewer signs only a
+build. A build attestation alone is therefore insufficient for this verifier.
+For one demonstration, freeze the disposable resources first and have the
+independent reviewer sign the complete one-use payload at build review,
+then have the owner inspect and countersign it at launch. No new trust
+mechanism, reusable grants, unsigned exceptions or self-approval. No person
+or key has been provisioned by this document. Any change to authenticated
+inputs needs a new decision. Discarding the ledger is never a retry procedure.
+
 The **backend-only** procedure below remains a different scope. Never use its
 `run` command or consent for the browser. Trust maps in `browser_approval.py`
 start empty. This checkout cannot authorize anyone. No demo setting, normal
@@ -680,7 +747,9 @@ python -c "import sys,hashlib,pathlib; from cryptography.hazmat.primitives.seria
 3. An authorized maintainer on a clean reviewed branch installs only public
    SHA-256 fingerprints of raw 32-byte keys. In the editor set the single entry
    of REVIEWERS to the checked reviewer fingerprint mapped to their stable
-   directory ID, and OWNERS to the separate owner fingerprint and ID.
+   verified non-sensitive directory ID, and OWNERS to the separate owner fingerprint and ID.
+   This repository is public. Use opaque IDs and keep the real identity
+   mapping in the controlled review system. Never publish the envelope.
    No other code, backend-only map or artifact may change. Require independent
    diff review, protected branch review and green CI. For key rotation or
    revocation stop outstanding launches and repeat review on a new commit.
@@ -723,12 +792,15 @@ if ($LASTEXITCODE) { throw 'Build failed' }
    or duplicate members. No BOM. Never sign placeholders. No signing data goes
    in the UI directory. Commit, image and profile cover the exact fixed bakery
    snapshot, protocol, model manifest and wheel lock. The synthetic fixture
-   is English, blue, square, no reference media, one draft, one attempt,
-   no retries, no generation of additional languages or revisions.
+   uses one English square still, blue theme, no input media and one GPU
+   attempt. The 512×512 frame receives the pinned typography and is returned
+   to 512×512 before canonical PNG storage. No image retry or revision.
+   Both signers must explicitly select the second case below to include a
+   subsequent CPU-only MP4. Never append it to an existing signed request.
 
 | Fields | Exact source or constraints |
 | --- | --- |
-| scope, cases, max_attempts | `stage4b-disposable-https-owner-only`, JSON array `["one-english-square-draft"]`, integer 1 |
+| scope, cases, max_attempts | `stage4b-disposable-https-owner-only`, either `["one-english-square-draft"]` or `["one-english-square-draft","one-approved-source-square-video-10s-en-or-ar-EG"]`, integer 1 |
 | approval_id, ledger_id | new ID matching the root suffix and existing protected ledger ID |
 | commit, host_id, daemon_id, postgres_id, system_id, endpoint, root, root_id | exact strings from describe, exclude ledger_path |
 | image, profile_digest | reviewed OCI ID including sha256 prefix, canonical profile hex without prefix |
@@ -780,12 +852,25 @@ if ($LASTEXITCODE) { throw 'Authorization denied' }
    connection and serves only signed UI bytes plus the existing API on loopback.
    In a fresh isolated browser profile open the signed origin, log in as
    `owner@browser.example.test`, open Synthetic pastry box, use the seeded plan
-   and queue the English 1:1 still once. The request nonce is server-side and
+   and select English, 1:1, no reference, then **Queue image** once.
+   Stop if the UI offers simulated generation instead. The request nonce is server-side and
    separate from the UI idempotency key. Before container create the ledger
    binds the grant and signed nonce to the job, fence and runtime nonce.
    Inspect the authenticated PNG. The owner must explicitly approve or reject
-   in the existing review UI. No automatic decision or publication. The session
-   ends after review. This is a disposable browser run, never a persistent demo.
+   in the existing review UI. No automatic decision or publication. Image-only
+   sessions end after that decision. Rejection ends the run in either scope.
+   For the signed two-item scope only, after image approval choose Video,
+   the same plan, 1:1, English or Egyptian Arabic, 10 seconds and the approved
+   image as the reference. Queue once. The pinned FFmpeg worker receives no
+   inference adapter. Verify the two scenes, play and seek into the second
+   scene, and explicitly review the second draft before expiry. The operator
+   console reports the pre-load filters, AppArmor flag, Landlock ABI,
+   load and inference milliseconds, peak allocated/reserved bytes and
+   container exit. Device usage is sampled at load, then before, during
+   and after inference. The reported inference maximum can miss transients.
+   Record only the private campaign window after login. Save the authenticated
+   PNG and MP4 privately before the final decision. Exclude credentials,
+   grant files and console paths. Record both owner decisions. The disposable schema is released after the last decision.
 9. Expiry, failure, cancellation or a crash never refunds the launch. On
    uncertainty preserve the tmpfs cluster, ledger, media, staging and device
    holds. Reconcile using the exact daemon, nonce, fenced attempt and confirmed
@@ -798,7 +883,8 @@ if ($LASTEXITCODE) { throw 'Authorization denied' }
 
 Leave all approval fields blank until the independent reviewer and project
 owner examine the exact candidate and record their separate decisions through
-the review system. The current trust maps in `stage3e_approval.py` are empty.
+the review system. Browser maps in `browser_approval.py` and the separate
+backend maps in `stage3e_approval.py` are empty in this candidate.
 The launcher therefore rejects all live authorizations in this checkout.
 
 | Independent reviewer entry | Recorded value |
