@@ -1,5 +1,10 @@
 # Stage 3E independent security approval package
 
+This document governs the original two-party policy. The separate
+[private local MVP procedure](LOCAL-MVP.md) requires explicit CLI selection,
+its own provisioned owner key and a different signed scope. Neither policy
+accepts a grant from the other. The evidence below remains advisory for the MVP.
+
 **BLOCKED — INDEPENDENT SECURITY APPROVAL REQUIRED.** This package describes
 the candidate and the proposed bounded test. The reviewer must supply their
 own approval record. The current application and demo have no real GPU route.

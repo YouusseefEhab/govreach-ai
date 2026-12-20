@@ -30,6 +30,7 @@ from local_ai_linux import stage3e_approval as base
 from local_ai_linux.browser_approval import ORIGIN, frontend_files, read_browser
 from local_ai_linux.browser_run import target
 from local_ai_linux.gpu_worker_adapter import GpuTestContainerAdapter, _match_preflight, _verified_stage
+from local_ai_linux.local_mvp import read_local_mvp
 from postgres_integration import isolated_postgres_schema, postgres_test_url
 
 
@@ -52,7 +53,7 @@ def seed(engine, grant, password_hash):
                     "offer": "Pastry box for pickup", "objective": "Show the pastry box",
                     "audience": "Synthetic visitors", "brief": ""}
         if grant.includes_video:
-            # Both signers review these fixed strings with the commit. No browser-provided copy.
+            # The signed commit fixes these strings. No browser-provided copy.
             snapshot.update(
                 video_english_copy=creative.validate_copy("A box of pastries", "Order yours for pickup at Synthetic Bakery.", rtl=False),
                 arabic_copy=creative.validate_arabic_copy("علبة معجنات", "اطلب علبتك واستلمها من Synthetic Bakery."),
@@ -160,7 +161,11 @@ def admission(grant, plan, adapter, original, start, start_video=None):
 
 
 def test_single_browser_draft(monkeypatch, provider):
-    grant = read_browser(Path(os.environ["MP_BROWSER_ENVELOPE"]))
+    policy = os.environ.pop("MP_BROWSER_LOCAL_MVP", None)
+    if policy not in (None, "1"):
+        raise ValueError("Unknown browser authorization policy")
+    read_grant = read_local_mvp if policy == "1" else read_browser
+    grant = read_grant(Path(os.environ["MP_BROWSER_ENVELOPE"]))
     a = grant.approval
     deadline = monotonic() + base.launched_deadline(a) - time() - 60
     proof = target(grant)
@@ -197,7 +202,7 @@ def test_single_browser_draft(monkeypatch, provider):
 
         class BrowserAdapter(GpuTestContainerAdapter):
             def _assert_review(self):
-                current = read_browser(self.review_file)
+                current = read_grant(self.review_file)
                 if current != grant:
                     raise ValueError("Browser grant changed")
                 base.launched_deadline(current.approval)
@@ -233,7 +238,7 @@ def test_single_browser_draft(monkeypatch, provider):
                 launched.put_nowait(ident)
 
             monkeypatch.setattr(creative, "admit", admission(grant, plan, adapter, creative.admit, start, launched.put_nowait))
-            if read_browser(a.path) != grant:
+            if read_grant(a.path) != grant:
                 raise ValueError("Browser grant changed")
             with ThreadPoolExecutor(max_workers=1) as pool, serve_loopback(
                 private_app(grant, files), a.root / "https.pem", base._external(a.root / "https.key"),

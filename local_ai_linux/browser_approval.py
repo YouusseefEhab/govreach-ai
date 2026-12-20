@@ -100,8 +100,13 @@ class BrowserGrant:
 
 def read_browser(path):
     raw, data = base._authenticate(path, FIELDS, DOMAIN, REVIEWERS, OWNERS)
+    return _bound_browser(path, raw, data, SCOPE)
+
+
+def _bound_browser(path, raw, data, scope):
+    """Shared resource checks after the selected policy authenticated the envelope."""
     ids = [data[k] for k in ("business_id", "operator_id", "plan_id", "request_nonce", "approval_id")]
-    if (data["scope"] != SCOPE or data["cases"] not in ([CASE], [CASE, VIDEO_CASE]) or data["origin"] != ORIGIN
+    if (data["scope"] != scope or data["cases"] not in ([CASE], [CASE, VIDEO_CASE]) or data["origin"] != ORIGIN
             or type(data["max_attempts"]) is not int or data["max_attempts"] != 1
             or type(data["campaign_id"]) is not int or not 0 < data["campaign_id"] < 2**31
             or not all(base._uuid(i) for i in ids) or len(set(ids)) != len(ids) or "0"*32 in ids):

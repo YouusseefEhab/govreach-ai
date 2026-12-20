@@ -12,7 +12,7 @@ from time import monotonic, time
 from app.core.security import hash_password
 from scripts.isolated_database import TEST_URL_ENV, test_database_url
 
-from . import stage3e_approval as base
+from . import local_mvp, stage3e_approval as base
 from .browser_approval import bindings, read_browser, signing_bytes
 from .bundle import HERE
 from .gpu_worker_adapter import DisposablePreflight
@@ -29,8 +29,8 @@ def target(grant):
     return proof
 
 
-def verify(path):
-    grant = read_browser(path)
+def verify(path, *, owner_only=False):
+    grant = local_mvp.read_local_mvp(path) if owner_only else read_browser(path)
     base.assert_unused(grant.approval)
     if any(grant.media.iterdir()):
         raise ValueError("New private media directory required")
@@ -39,17 +39,17 @@ def verify(path):
     return grant
 
 
-def run(path, model):
+def run(path, model, *, owner_only=False):
     if not sys.stdin.isatty():
         raise ValueError("Interactive operator console required")
-    original = verify(path)
+    original = verify(path, owner_only=owner_only)
     password = getpass("New disposable owner passphrase (20-100 characters): ")
     if not 20 <= len(password.strip()) <= 100 or password != password.strip():
         raise ValueError("Invalid disposable passphrase length")
     password_hash = hash_password(password)
     del password
     start, now = monotonic(), time()
-    grant = verify(path)
+    grant = verify(path, owner_only=owner_only)
     if grant != original:
         raise ValueError("Browser grant changed during operator setup")
     a = grant.approval
@@ -64,6 +64,9 @@ def run(path, model):
            if k in os.environ}
     env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", MARKETPILOT_STAGE3E_WATCHDOG_TOKEN=token,
                MP_BROWSER_ENVELOPE=str(path), MP_BROWSER_MODEL=str(model), MP_BROWSER_OWNER_HASH=password_hash)
+    # Never inherit policy selection from the calling environment or the grant.
+    if owner_only:
+        env["MP_BROWSER_LOCAL_MVP"] = "1"
     base.consume(a, token, now + budget)
     return run_bounded("pytest", ["-xqs", "--tb=no", "-p", "no:cacheprovider", "--basetemp", str(scratch / "pytest"),
                                   "tests/browser_gpu_case.py::test_single_browser_draft"],
@@ -74,11 +77,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("bindings").add_argument("--root", required=True, type=Path)
-    sign = commands.add_parser("signing-bytes")
+    sign = commands.add_parser("signing-bytes", allow_abbrev=False)
+    sign.add_argument("--local-mvp", action="store_true")
     sign.add_argument("--payload", required=True, type=Path)
     sign.add_argument("--out", required=True, type=Path)
     for name in ("verify", "run"):
-        command = commands.add_parser(name)
+        command = commands.add_parser(name, allow_abbrev=False)
+        command.add_argument("--local-mvp", action="store_true")
         command.add_argument("--review", required=True, type=Path)
         if name == "run":
             command.add_argument("--model", required=True, type=Path)
@@ -86,15 +91,15 @@ def main():
     if args.action == "bindings":
         print(json.dumps(bindings(args.root)))
     elif args.action == "signing-bytes":
-        data = signing_bytes(args.payload)
+        data = local_mvp.signing_bytes(args.payload) if args.local_mvp else signing_bytes(args.payload)
         base._external(args.out.parent, directory=True)
         with args.out.open("xb") as target_file:
             target_file.write(data)
     elif args.action == "verify":
-        verify(args.review)
+        verify(args.review, owner_only=args.local_mvp)
         print("Verified unused browser grant. No GPU execution.")
     else:
-        return run(args.review, args.model)
+        return run(args.review, args.model, owner_only=args.local_mvp)
 
 
 if __name__ == "__main__":

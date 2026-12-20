@@ -27,8 +27,9 @@ from test_creative_gpu import checked_review, gpu_module
 
 
 @pytest.fixture
-def signed(gpu_module, monkeypatch, tmp_path):
-    from local_ai_linux import browser_approval as browser, stage3e_approval as base
+def signed(gpu_module, monkeypatch, tmp_path, request):
+    from local_ai_linux import browser_approval as browser, local_mvp, stage3e_approval as base
+    local = getattr(request, "param", "strict") == "local"
     assert browser.REVIEWERS is not base.REVIEWERS and browser.OWNERS is not base.OWNERS
     monkeypatch.setattr(base, "ledger_path", lambda: tmp_path / "ledger" / "runs.sqlite3")
     device = uuid4()
@@ -51,15 +52,24 @@ def signed(gpu_module, monkeypatch, tmp_path):
                 expires_at=(datetime.now(timezone.utc)+timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 **browser.bindings(root))
     keys = {}
-    for role, attr, decision in (("independent_reviewer", "REVIEWERS", "approved"), ("project_owner", "OWNERS", "accepted")):
+    roles = (("independent_reviewer", "REVIEWERS", "approved"), ("project_owner", "OWNERS", "accepted"))
+    for role, attr, decision in (roles[1:] if local else roles):
         keys[role] = key = Ed25519PrivateKey.generate()
         fp = sha256(key.public_key().public_bytes_raw()).hexdigest()
-        monkeypatch.setattr(browser, attr, {fp: "fixture-" + role})
-        data[role] = dict(identity="fixture-" + role, decision=decision)
+        if local:
+            monkeypatch.setattr(local_mvp, "OWNER_SHA256", fp)
+            data.update(scope=local_mvp.SCOPE, cases=[browser.CASE, browser.VIDEO_CASE],
+                        issued_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        risk_review_sha256=local_mvp.risk_digest(),
+                        risk_acceptance={k: "accept-one-attempt" for k in local_mvp.RISKS})
+        else:
+            monkeypatch.setattr(browser, attr, {fp: "fixture-" + role})
+        data[role] = dict(identity=fp if local else "fixture-" + role, decision=decision)
 
     path = tmp_path / "envelope.json"
+    read = local_mvp.read_local_mvp if local else browser.read_browser
 
-    def issue(domain=browser.DOMAIN, **changes):
+    def issue(domain=local_mvp.DOMAIN if local else browser.DOMAIN, **changes):
         payload = {**data, **changes}
         message = domain + json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
         signatures = {k: dict(public_key=v.public_key().public_bytes_raw().hex(), signature=v.sign(message).hex())
@@ -68,14 +78,15 @@ def signed(gpu_module, monkeypatch, tmp_path):
         return path
 
     def launch(**changes):
-        grant = browser.read_browser(issue(**changes))
+        grant = read(issue(**changes))
         token = token_hex(32)
         base.consume(grant.approval, token, time()+600)
         monkeypatch.setenv("MARKETPILOT_STAGE3E_WATCHDOG_TOKEN", token)
         monkeypatch.setattr(base.os, "getppid", lambda: os.getpid())
         return grant
 
-    return SimpleNamespace(issue=issue, launch=launch, browser=browser, base=base, root=root)
+    return SimpleNamespace(issue=issue, launch=launch, browser=browser, base=base, root=root,
+                           read=read, local=local, mvp=local_mvp)
 
 
 def test_signed_browser_domain_and_identity(signed, monkeypatch):
@@ -142,6 +153,108 @@ def test_browser_rejects_signed_wrong_scope(signed, change):
         signed.browser.read_browser(signed.issue(**change))
 
 
+@pytest.mark.parametrize("signed", ["local"], indirect=True)
+class TestLocalMvp:
+    def test_signing_command_never_selects_policy_implicitly(self, signed, monkeypatch, tmp_path):
+        from local_ai_linux import browser_run
+
+        envelope = json.loads(signed.issue().read_bytes())
+        payload, message = tmp_path / "unsigned.json", tmp_path / "message"
+        payload.write_text(json.dumps(envelope["payload"]), encoding="ascii")
+        args = ["browser_run", "signing-bytes", "--payload", str(payload), "--out", str(message)]
+        monkeypatch.setenv("MP_BROWSER_LOCAL_MVP", "1")
+        monkeypatch.setattr(browser_run.sys, "argv", args)
+        with pytest.raises(ValueError):
+            browser_run.main()
+        assert not message.exists()
+        monkeypatch.setattr(browser_run.sys, "argv", [*args, "--local-mvp"])
+        browser_run.main()
+        proof = envelope["signatures"]["project_owner"]
+        signed.base._verify_signature(bytes.fromhex(proof["public_key"]), bytes.fromhex(proof["signature"]),
+                                      message.read_bytes())
+
+    def test_tamper_and_expiry_during_setup(self, signed, monkeypatch):
+        path = signed.issue()
+        grant = signed.read(path)
+        monkeypatch.setattr(signed.base, "time", lambda: grant.approval.expires)
+        with pytest.raises(ValueError, match="expired"):
+            grant.check()
+        envelope = json.loads(path.read_bytes())
+        envelope["payload"]["request_nonce"] = uuid4().hex
+        path.write_text(json.dumps(envelope), encoding="ascii")
+        with pytest.raises(ValueError, match="signature"):
+            signed.read(path)
+
+    def test_explicit_policy_separate_key_and_domain(self, signed, monkeypatch):
+        from local_ai_linux import browser_run
+
+        path = signed.issue()
+        envelope = json.loads(path.read_bytes())
+        payload = path.with_name("payload.json")
+        payload.write_text(json.dumps(envelope["payload"]), encoding="ascii")
+        assert signed.mvp.signing_bytes(payload).startswith(signed.mvp.DOMAIN)
+        assert signed.read(path).includes_video
+        monkeypatch.setenv("MP_BROWSER_LOCAL_MVP", "1")
+        for other in (browser_run.verify, signed.base.read_approval, signed.browser.read_browser):
+            with pytest.raises(ValueError):
+                other(path)
+        with pytest.raises(ValueError):
+            signed.browser.signing_bytes(payload)
+        with pytest.raises(ValueError, match="signature"):
+            signed.read(signed.issue(domain=signed.browser.DOMAIN))
+        for fingerprint in ("", "0" * 64, "7" * 64):
+            monkeypatch.setattr(signed.mvp, "OWNER_SHA256", fingerprint)
+            with pytest.raises(ValueError):
+                signed.read(signed.issue())
+
+    def test_invalid_signature_wrong_key_and_extra_signer(self, signed):
+        for field, value in (("signature", "0"*128), ("public_key", "1"*64), ("extra", True)):
+            path = signed.issue()
+            envelope = json.loads(path.read_bytes())
+            envelope["signatures"]["project_owner"][field] = value
+            path.write_text(json.dumps(envelope), encoding="ascii")
+            with pytest.raises(ValueError):
+                signed.read(path)
+        envelope["signatures"]["project_owner"].pop("extra")
+        envelope["signatures"]["independent_reviewer"] = {}
+        path.write_text(json.dumps(envelope), encoding="ascii")
+        with pytest.raises(ValueError):
+            signed.read(path)
+
+    @pytest.mark.parametrize("change", [
+        {"expires_at": "2000-01-01T00:00:00Z"}, {"expires_at": "2099-01-01T00:00:00Z"},
+        {"issued_at": "2099-01-01T00:00:00Z"}, {"wall_seconds": 901}, {"max_attempts": 2},
+        {"host_id": "0"*64}, {"image": "other"}, {"profile_digest": "0"*64}, {"commit": "0"*40},
+        {"ui_sha256": "0"*64}, {"certificate_sha256": "0"*64}, {"endpoint": "192.0.2.1:65000"},
+        {"origin": "http://127.0.0.1:18443"}, {"scope": "stage4b-disposable-https-owner-only"},
+        {"cases": ["one-english-square-draft", "retry"]}, {"project_owner": {"decision": "declined"}},
+        {"risk_review_sha256": "0"*64}, {"safety_checker_required": False}, {"independent_reviewer": {}},
+    ])
+    def test_even_signed_expansion_is_refused(self, signed, change):
+        with pytest.raises(ValueError):
+            signed.read(signed.issue(**change))
+
+    def test_each_risk_requires_explicit_acceptance(self, signed):
+        for risk in signed.mvp.RISKS:
+            choices = {k: "accept-one-attempt" for k in signed.mvp.RISKS}
+            del choices[risk]
+            with pytest.raises(ValueError, match="risk"):
+                signed.read(signed.issue(risk_acceptance=choices))
+
+    @pytest.mark.parametrize("filename", ["model_manifest.json", "linux-amd64-cu126.lock.json", "LOCAL-MVP.md"])
+    def test_changed_local_artifacts(self, signed, monkeypatch, filename):
+        path = signed.issue()
+        for name in ("model_manifest.json", "linux-amd64-cu126.lock.json", "LOCAL-MVP.md"):
+            (signed.root / name).write_bytes((signed.mvp.HERE / name).read_bytes())
+        monkeypatch.setattr(signed.mvp, "HERE", signed.root)
+        assert signed.read(path).includes_video
+        with (signed.root / filename).open("ab") as f:
+            f.write(b" ")
+        with pytest.raises(ValueError):
+            signed.read(path)
+
+
+@pytest.mark.parametrize("signed", ["strict", "local"], indirect=True)
 def test_browser_replay_and_concurrent_attempts(signed):
     grant = signed.launch()
     with pytest.raises(ValueError, match="consumed"):
@@ -164,6 +277,7 @@ def test_browser_replay_and_concurrent_attempts(signed):
         grant.check()
 
 
+@pytest.mark.parametrize("signed", ["strict", "local"], indirect=True)
 def test_launcher_burns_before_child_failure(signed, monkeypatch):
     from local_ai_linux import browser_run
 
@@ -173,21 +287,25 @@ def test_launcher_burns_before_child_failure(signed, monkeypatch):
     monkeypatch.setattr(browser_run.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(browser_run, "getpass", lambda _: token_hex(24))
     monkeypatch.setenv(browser_run.TEST_URL_ENV, "synthetic-unreachable")
+    monkeypatch.setenv("MP_BROWSER_LOCAL_MVP", "1")
 
     def failed_child(module, arguments, *, cwd, environment, deadline):
         with pytest.raises(ValueError, match="consumed"):
-            signed.base.assert_unused(signed.browser.read_browser(path).approval)
+            signed.base.assert_unused(signed.read(path).approval)
+        assert environment.get("MP_BROWSER_LOCAL_MVP") == ("1" if signed.local else None)
         assert module == "pytest" and arguments[-1] == "tests/browser_gpu_case.py::test_single_browser_draft"
         assert "MARKETPILOT_STAGE3E_RUN" not in environment
         return 124
 
     monkeypatch.setattr(browser_run, "run_bounded", failed_child)
-    assert browser_run.run(path, signed.root / "absent") == 124
+    assert browser_run.run(path, signed.root / "absent", owner_only=signed.local) == 124
     with pytest.raises(ValueError, match="consumed"):
-        browser_run.verify(path)
+        browser_run.verify(path, owner_only=signed.local)
 
 
-@pytest.mark.parametrize("video_locale", [None, "en", "ar-EG"])
+@pytest.mark.parametrize("signed,video_locale", [
+    ("strict", None), ("strict", "en"), ("strict", "ar-EG"), ("local", "en"), ("local", "ar-EG"),
+], indirect=["signed"])
 def test_browser_private_case_fake_only(signed, monkeypatch, test_engine, store, video_locale):
     import browser_gpu_case as case
 
