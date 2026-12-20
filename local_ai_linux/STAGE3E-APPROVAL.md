@@ -27,11 +27,59 @@ revision `451f4fe16113bff5a5d2269ed5ad43b0592e9a14`. The image has no weights.
 All 23,214 regular dependency files and six application files matched the prior image.
 The CUDA layer diff ID is `sha256:f229b3aac7d3841c364a9946fbeb3de0ca12f653037637f8d08d6f60ae75b1c5`.
 The image's runtime.py hash is `67696eaddf70a9292cf7d31166020b10f1da098ea47254f0a11e6b8541c0c834`.
-Its standalone AST matched the checkout after selecting the non-package import branch.
-It is not byte-identical to current source. The required checker, 512-square FP16
-20-step contract, isolated entrypoint, UID/GID 65532 and existing launcher restrictions
-remain. The new candidate was never started. Checker execution, import compatibility
-after pip removal, actual driver boundary and live output are **unverified**.
+The following review supersedes older startup observations for this image.
+
+### Preliminary review follow-up, 2026-12-20
+
+**Source.** Extracted from an unstarted container by immutable image ID.
+The 9,023-byte runtime matches Git `e084c062922323351151d9a39cb692144a73db90`
+exactly. The 9,264-byte version at `b34139cfe11ed30e7a8ce7ea98118eebbbde72c2`
+has SHA-256 `a0d55c92926579f6d6a722fb980bc46cc82dff9d04490f804ad075fa46f9f2a7`.
+One hunk differs. The checkout adds package-relative imports for host tooling.
+Both direct scripts insert the same resolved, read-only application directory
+and import identical symbols. The remaining edits are indentation, a comment
+and a blank line. The prefix (168 bytes) and suffix (8,523 bytes) are identical.
+Boundary, bundle, protocol, wheel lock and model manifest match exactly.
+See the private byte comparison and image-to-source unified diff. No rebuild.
+
+**Scanner and contents.** All three original December 18 raw files below were
+recovered and verified against their full hashes. Restrict the originals to
+authenticated reviewers. The findings contain local path metadata. In addition
+to the full inventory, two non-root CPU runs checked 29,633 names including
+172 links under /usr, the app, dependencies and model. Neither Module/Load.pm
+nor the sqlite3 CLI was found. Python's sqlite3 directory and native SQLite
+library are distinct from the CLI. Perl File::Path 2.18 was confirmed present.
+The advisory assessment recommends considering the residual risk only for
+this fixed request. The independent human reviewer and the owner must each
+decide whether to accept that scope or require remediation, rebuild, rescan
+and renewed review. Neither decision is recorded here. On a rebuild assess
+omitting the nine CPython test extensions
+and _tkinter, then repeat dependency and safety checks.
+
+**Startup.** The original image ran twice with a CPU-only diagnostic instead
+of the production entrypoint. The diagnostic used the full candidate cgroup
+limits, no GPU requests or device nodes, read-only dependencies and model,
+the CPU mount allowlist and no driver write grants. Python 3.12.16 imported
+the pipeline and dependencies without pip or ensurepip. All 71 locked versions
+and 15 model files matched. The actual checker on CPU FP32 returned one false
+flag and unchanged uniform gray pixels per run. Both exited 0 without OOM and
+were removed. No diffusion inference, GPU initialization or GPU attestation.
+
+**Pre-load.** Regenerate host_id using describe on the final trusted checkout.
+Both signatures cover the same host_id digest of Windows identity and the
+single local NVIDIA inventory row (index 0, UUID, model, memory and driver).
+Only the UUID from that verified observation selects the worker device.
+There is no separate selector field. Keep host inventory, Docker command lines
+and inspection output private. Require [Docker selection by UUID](https://docs.docker.com/engine/containers/gpu/)
+and exactly that one DeviceID before start and on the running container
+before LOAD. Reauthenticate the host binding after the sandbox probe.
+Require exactly three active seccomp filters, AppArmor inactive and Landlock
+ABI 7 on this host. Abort on drift or unsupported selection, without index
+or all-device fallback. [WSL GPU filtering limitations](https://docs.nvidia.com/cuda/wsl-user-guide/index.html)
+remain relevant. This relies on the trusted host driver and Docker device
+mapping. The image protocol does not attest a physical UUID inside the container.
+If independent device-level attestation is required, stop and review a new
+protocol and profile. Keep single-use accounting and no automatic retries.
 
 ### Patch provenance and offline reproduction
 
@@ -403,7 +451,8 @@ exit 3. Read or staging I/O failures return exit 4.
 - The checked configuration is Linux AMD64, non-root UID/GID 65532, read-only
   root and model mount, `--network=none`, private IPC and cgroup namespaces,
   builtin seccomp, no new privileges, and all capabilities removed. The only
-  GPU request is device 0. Docker uses a fixed local endpoint and an empty
+  standalone diagnostic GPU request is device 0. The authenticated worker
+  instead pins the observed device UUID as described above. Docker uses a fixed local endpoint and an empty
   client configuration. The container receives no Docker socket, PostgreSQL
   URL, campaign copy or private asset paths. The wire data is an enumerated
   subject, palette and server-derived seed.
@@ -744,7 +793,13 @@ openssl pkey -in $privateKey -pubout -out $publicPem
 python -c "import sys,hashlib,pathlib; from cryptography.hazmat.primitives.serialization import load_pem_public_key; from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey; k=load_pem_public_key(pathlib.Path(sys.argv[1]).read_bytes()); assert isinstance(k, Ed25519PublicKey); b=k.public_bytes_raw(); print(b.hex(), hashlib.sha256(b).hexdigest())" $publicPem
 ```
 
-3. An authorized maintainer on a clean reviewed branch installs only public
+3. First review the remediation commit against baseline
+   `b34139cfe11ed30e7a8ce7ea98118eebbbde72c2` and verify CI for that exact
+   commit. After independent acceptance of the evidence and identity checks,
+   the anchor-only commit must have the remediation commit as its sole parent.
+   Review both diffs separately. Verify CI on the final SHA and bind both
+   signatures to that final SHA. Neither earlier commit authorizes a launch.
+   An authorized maintainer on a clean reviewed branch installs only public
    SHA-256 fingerprints of raw 32-byte keys. In the editor set the single entry
    of REVIEWERS to the checked reviewer fingerprint mapped to their stable
    verified non-sensitive directory ID, and OWNERS to the separate owner fingerprint and ID.

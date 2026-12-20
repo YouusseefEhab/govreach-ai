@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 from threading import Lock, Thread
 from time import monotonic
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 if __package__:
     from .boundary import FAKE_LIMITS, GPU_LIMITS, SHM_LIMIT
@@ -66,7 +66,20 @@ def _flags(gpu):
             f"--tmpfs=/scratch:{_scratch(scratch)}", f"--shm-size={SHM_LIMIT}")
 
 
-def _spec_valid(spec, image, nonce, mode, model, apparmor):
+_STANDALONE = object()
+
+
+def _device_selector(mode, device):
+    if device is _STANDALONE:
+        # The standalone diagnostics retain their legacy device index. The
+        # application worker always supplies its selector and cannot fall back.
+        return "0"
+    if mode != "gpu" or not isinstance(device, UUID) or not device.int:
+        raise SandboxError("Invalid GPU selector")
+    return f"GPU-{device}"
+
+
+def _spec_valid(spec, image, nonce, mode, model, apparmor, device=_STANDALONE):
     host, config = spec["HostConfig"], spec["Config"]
     gpu = mode in GPU_MODES
     memory, pids, cpu, scratch = GPU_LIMITS if gpu else FAKE_LIMITS
@@ -83,9 +96,12 @@ def _spec_valid(spec, image, nonce, mode, model, apparmor):
             return False
     devices = host.get("DeviceRequests") or []
     if gpu:
-        if len(devices) != 1 or devices[0]["DeviceIDs"] != ["0"] or devices[0]["Capabilities"] != [["gpu"]]:
+        if (len(devices) != 1 or devices[0]["DeviceIDs"] != [_device_selector(mode, device)]
+                or devices[0]["Capabilities"] != [["gpu"]]
+                or devices[0]["Count"] != 0 or devices[0]["Driver"] or devices[0]["Options"]
+                or host.get("DeviceCgroupRules")):
             return False
-    elif devices:
+    elif devices or (device is not None and device is not _STANDALONE):
         return False
     return (
         spec["Image"] == image and config["Image"] == image and config["Labels"].get(LABEL + "nonce") == nonce
@@ -153,9 +169,9 @@ class Docker:
             raise SandboxError("Unexpected container identity")
         return spec
 
-    def create(self, name, nonce, image, mode, model):
+    def create(self, name, nonce, image, mode, model, device=_STANDALONE):
         gpu = mode in GPU_MODES
-        arguments = ["--gpus=device=0"] if gpu else []
+        arguments = [f"--gpus=device={_device_selector(mode, device)}"] if gpu else []
         if model:
             # Docker --mount uses CSV. Refuse ambiguous local paths before constructing the argument.
             if any(character in str(model) for character in ',"\r\n'):

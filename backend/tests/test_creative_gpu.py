@@ -59,6 +59,139 @@ def checked_review(system_id="1", port=65000):
                            (root / "model_manifest.json").read_bytes(), (root / "linux-amd64-cu126.lock.json").read_bytes())
 
 
+def test_gpu_host_binding_requires_the_single_reviewed_device(gpu_module):
+    from local_ai_linux.stage3e_approval import _reviewed_host_binding
+
+    machine, device = uuid4(), uuid4()
+    row = f"0, GPU-{device}, NVIDIA GeForce RTX 3060 Laptop GPU, 6144, 610.60".encode()
+    bound, selected = _reviewed_host_binding(machine, row)
+    assert selected == device
+    assert _reviewed_host_binding(machine, row + b"\r\n") == (bound, selected)
+    assert _reviewed_host_binding(uuid4(), row)[0] != bound
+    assert _reviewed_host_binding(machine, row.replace(str(device).encode(), str(uuid4()).encode()))[0] != bound
+    for other in (b"", row + b"\n" + row, b"1" + row[1:], row.replace(b"3060", b"3070"),
+                  row.replace(b"6144", b"8192"), row.replace(b"610.60", b"610.59"), row.replace(b"GPU-", b"")):
+        with pytest.raises(ValueError, match="reviewed laptop GPU"):
+            _reviewed_host_binding(machine, other)
+
+
+def test_worker_docker_request_uses_only_the_approved_uuid(gpu_module):
+    from local_ai_linux import supervisor
+
+    commands = []
+
+    def capture(*args):
+        commands.append(args)
+        return b"1" * 64
+
+    docker = SimpleNamespace(_run=capture)
+    device = uuid4()
+    args = (docker, "test", uuid4().hex, REAL_CONTAINER_CANDIDATE.image, "gpu", None)
+    for invalid in (None, UUID(int=0), "0", "all"):
+        with pytest.raises(supervisor.SandboxError):
+            supervisor.Docker.create(*args, invalid)
+    supervisor.Docker.create(*args, device)
+    [command] = commands
+    assert [arg for arg in command if arg.startswith("--gpus")] == [f"--gpus=device=GPU-{device}"]
+
+
+@pytest.mark.parametrize("evidence", [
+    "device", "options", "count", "network", "mount", "seccomp", "privileged", "running_mapping", "host_change",
+    (2, 0, 7), (4, 0, 7), (3, 1, 7), (3, 0, 3), (3, 0, 8), (3, 0, 7),
+])
+def test_gpu_preload_rejects_drift_without_load_or_retry(gpu_module, monkeypatch, tmp_path, evidence):
+    from local_ai_linux import supervisor, worker_adapter
+    from local_ai_linux.protocol import Op, SECURITY
+
+    # Exercise the worker up to the hard stop without contacting Docker or CUDA.
+    monkeypatch.setattr(supervisor.Path, "home", lambda: tmp_path)
+    preflight = SimpleNamespace(assert_authorized=lambda: None, check_target=lambda _: None, daemon_id="test")
+    model = tmp_path / (gpu_module.STAGING_PREFIX + "test") / "bundle"
+    adapter = gpu_module.GpuTestContainerAdapter(
+        REAL_CONTAINER_CANDIDATE, uuid4(), checked_review(), preflight, None, tmp_path / "unused", tmp_path, model,
+        monotonic() + 60,
+    )
+    operations, checks, cleanup = [], [], []
+    nonce = uuid4()
+    memory, pids, cpu, scratch = supervisor.GPU_LIMITS
+    board = uuid4()
+    device = dict(DeviceIDs=[f"GPU-{board}"], Capabilities=[["gpu"]], Count=0, Driver="", Options={})
+    host = dict(
+        Mounts=[dict(Source=str(model), Target="/model", Type="bind", ReadOnly=True)],
+        DeviceRequests=[device], Devices=[], NetworkMode="none", ReadonlyRootfs=True, Privileged=False,
+        CapAdd=[], Binds=[], VolumesFrom=[], PidMode="", PortBindings={}, PublishAllPorts=False,
+        IpcMode="private", CgroupnsMode="private", AutoRemove=False, RestartPolicy={"Name": "no"},
+        LogConfig={"Type": "none"}, CapDrop=["ALL"], SecurityOpt=["no-new-privileges=true", "seccomp=builtin"],
+        Memory=memory, MemorySwap=memory, NanoCpus=cpu * 10**9, PidsLimit=pids, ShmSize=supervisor.SHM_LIMIT,
+        Tmpfs={"/scratch": supervisor._scratch(scratch)},
+        Ulimits=[dict(Name=k, Soft=v, Hard=v) for k, v in (("core", 0), ("nofile", 256), ("fsize", 67108864))],
+    )
+    spec = dict(
+        Name="/" + adapter._name(nonce), Image=adapter.profile.image, HostConfig=host,
+        NetworkSettings={"Networks": {"none": {}}}, State={"Running": False},
+        Mounts=[dict(Type="bind", Destination="/model", RW=False, Propagation="rprivate")],
+        Config=dict(Labels={supervisor.LABEL + "nonce": nonce.hex}, Image=adapter.profile.image, Cmd=["gpu"],
+                    Entrypoint=supervisor.ENTRYPOINT, User="65532:65532", OpenStdin=True, Tty=False),
+    )
+    assert supervisor._spec_valid(spec, adapter.profile.image, nonce.hex, "gpu", model, False, board)
+    if evidence == "device":
+        device["DeviceIDs"] = ["0"]
+    elif evidence == "options":
+        device["Options"] = {"unexpected": "true"}
+    elif evidence == "count":
+        device["Count"] = -1
+    elif evidence == "network":
+        host["NetworkMode"] = "bridge"
+    elif evidence == "mount":
+        spec["Mounts"][0]["RW"] = True
+    elif evidence == "seccomp":
+        host["SecurityOpt"].pop()
+    elif evidence == "privileged":
+        host["Privileged"] = True
+
+    post_probe = evidence in ("running_mapping", "host_change")
+
+    def recheck(self):
+        checks.append(True)
+        if len(checks) == 2 and evidence == "host_change":
+            return uuid4()
+        if len(checks) == 2 and not post_probe:
+            raise ValueError("Signed host changed during startup")
+        return board
+
+    def exchange(operation, *args, **kwargs):
+        operations.append(operation)
+        assert operation in (Op.HELLO, Op.PROBE)
+        if operation == Op.PROBE:
+            spec["State"]["Running"] = True
+            if evidence == "running_mapping":
+                device["DeviceIDs"] = [f"GPU-{uuid4()}"]
+            return SECURITY.pack(3, 0, 7) if post_probe else SECURITY.pack(*evidence)
+        return b""
+
+    def create(*args):
+        assert args[-1] == board
+        return "1" * 64
+
+    @contextmanager
+    def transport(self):
+        process = SimpleNamespace(poll=lambda: 0, wait=lambda timeout: 0, stdin=BytesIO(), stdout=BytesIO())
+        yield SimpleNamespace(
+            daemon_id="test", apparmor=False, confirm_daemon=lambda: None, verify_image=lambda *args: None,
+            create=create, attach=lambda _: process, reap=lambda *_: (0, False),
+            inspect=lambda _: spec,
+        )
+
+    monkeypatch.setattr(type(adapter), "_docker", transport)
+    monkeypatch.setattr(type(adapter), "_assert_review", recheck)
+    monkeypatch.setattr(worker_adapter, "Client", lambda _: SimpleNamespace(exchange=exchange))
+    with pytest.raises(LocalImageFailed):
+        adapter.generate(None, nonce, monotonic() + 60, lambda: True, lambda *a, **kw: None, cleanup.append)
+    assert operations == ([Op.HELLO, Op.PROBE] if post_probe or isinstance(evidence, tuple) else [])
+    assert len(checks) == (2 if post_probe or evidence == (3, 0, 7) else 1)
+    assert cleanup == ["stopping", "stopped"] and not adapter.pending
+
+
 def test_offline_candidate_matches_pinned_scan_and_preserves_cuda_payload(gpu_module):
     from local_ai_linux.audit_layers import PINS
 
@@ -131,7 +264,8 @@ def test_gpu_host_hold_requires_matching_exit_proof(gpu_module, monkeypatch, tmp
     from local_ai_linux import supervisor
 
     monkeypatch.setattr(supervisor.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(gpu_module.GpuTestContainerAdapter, "_assert_review", lambda _: None)
+    board = uuid4()
+    monkeypatch.setattr(gpu_module.GpuTestContainerAdapter, "_assert_review", lambda _: board)
     preflight = SimpleNamespace(assert_authorized=lambda: None, check_target=lambda _: None, daemon_id="synthetic-engine")
     model = tmp_path / (gpu_module.STAGING_PREFIX + "simulated") / "bundle"
     adapter = gpu_module.GpuTestContainerAdapter(
@@ -160,7 +294,8 @@ def test_gpu_host_hold_requires_matching_exit_proof(gpu_module, monkeypatch, tmp
         yield docker
 
     monkeypatch.setattr(gpu_module.GpuTestContainerAdapter, "_docker", simulated_docker)
-    with adapter._execution(docker, nonce) as (_, confirmed):
+    with adapter._execution(docker, nonce) as (_, confirmed, selected):
+        assert selected == board
         confirmed[0] = False  # Simulates a lost runtime after the durable launch intent.
     assert adapter.pending == {nonce}
     with pytest.raises(FileExistsError):

@@ -31,7 +31,8 @@ def signed(gpu_module, monkeypatch, tmp_path):
     from local_ai_linux import browser_approval as browser, stage3e_approval as base
     assert browser.REVIEWERS is not base.REVIEWERS and browser.OWNERS is not base.OWNERS
     monkeypatch.setattr(base, "ledger_path", lambda: tmp_path / "ledger" / "runs.sqlite3")
-    monkeypatch.setattr(base, "machine_id", lambda: "1" * 64)
+    device = uuid4()
+    monkeypatch.setattr(base, "_host_binding", lambda: ("1" * 64, device))
     monkeypatch.setattr(base, "committed_revision", lambda: "2" * 40)
     ident = uuid4().hex
     root = tmp_path / ("marketpilot-stage3e-run-" + ident)
@@ -102,6 +103,32 @@ def test_signed_browser_domain_and_identity(signed, monkeypatch):
     (signed.root / "ui/index.html").write_bytes(b"edited")
     with pytest.raises(ValueError, match="assets"):
         b.read_browser(signed.issue())
+
+
+@pytest.mark.parametrize("role", ["independent_reviewer", "project_owner"])
+def test_signed_host_requires_both_signatures_and_matching_gpu(signed, role, monkeypatch):
+    # Issue two otherwise identical test envelopes for different synthetic boards.
+    machine = uuid4()
+    def binding(device):
+        row = f"0, GPU-{device}, NVIDIA GeForce RTX 3060 Laptop GPU, 6144, 610.60".encode()
+        return signed.base._reviewed_host_binding(machine, row)
+
+    original, replacement = binding(uuid4()), binding(uuid4())
+    monkeypatch.setattr(signed.base, "_host_binding", lambda: original)
+    path = signed.issue(host_id=original[0])
+    first = json.loads(path.read_bytes())
+    grant = signed.browser.read_browser(path)
+    assert grant.approval.gpu_uuid == original[1]
+    assert str(original[1]) not in repr(grant) + path.read_text()
+    monkeypatch.setattr(signed.base, "_host_binding", lambda: replacement)
+    with pytest.raises(ValueError, match="scope"):
+        signed.browser.read_browser(path)
+    path = signed.issue(host_id=replacement[0])
+    second = json.loads(path.read_bytes())
+    second["signatures"][role] = first["signatures"][role]
+    path.write_text(json.dumps(second), encoding="ascii")
+    with pytest.raises(ValueError, match="signature"):
+        signed.browser.read_browser(path)
 
 
 @pytest.mark.parametrize("change", [

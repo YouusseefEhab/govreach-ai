@@ -131,10 +131,21 @@ class GpuTestContainerAdapter(WorkerContainerAdapter):
         approval = read_approval(self.review_file)
         launched_deadline(approval)
         _match_preflight(approval, self.preflight, self.url, self.root)
+        return approval.gpu_uuid
+
+    def _before_load(self, evidence, device):
+        # Exact post-maintenance CPU baseline. Any drift needs a fresh review.
+        if evidence != (3, 0, 7):
+            raise SandboxError("Unexpected seccomp, AppArmor or Landlock evidence")
+        # Both operator scopes re-authenticate the signed host/GPU binding here.
+        if self._assert_review() != device:
+            raise SandboxError("Approved GPU changed during startup")
 
     @contextmanager
     def _execution(self, docker, nonce):
-        self._assert_review()
+        device = self._assert_review()
+        if not isinstance(device, UUID) or not device.int:
+            raise SandboxError("Missing approved GPU identity")
         self.preflight.check_target(self.url)
         if docker.daemon_id != self.preflight.daemon_id or monotonic() >= self.host_deadline:
             raise ValueError("Stage 3E daemon or wall-clock preflight failed")
@@ -142,7 +153,7 @@ class GpuTestContainerAdapter(WorkerContainerAdapter):
         try:
             with gpu_hold(nonce.hex, docker.daemon_id, self._name(nonce), confirmed):
                 self.pending.add(nonce)
-                yield self.model, confirmed
+                yield self.model, confirmed, device
         finally:
             if confirmed[0]:
                 self.pending.discard(nonce)

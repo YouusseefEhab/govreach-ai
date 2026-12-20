@@ -46,7 +46,8 @@ def test_scope_tamper_and_replay_fail_closed(gpu_module, tmp_path, monkeypatch):
     commit, host = "1" * 40, "2" * 64
     fake_keys = [b"a" * 32, b"b" * 32]
     monkeypatch.setattr(approval, "committed_revision", lambda: commit)
-    monkeypatch.setattr(approval, "machine_id", lambda: host)
+    device = uuid4()
+    monkeypatch.setattr(approval, "_host_binding", lambda: (host, device))
     monkeypatch.setattr(approval, "REVIEWERS", {sha256(fake_keys[0]).hexdigest(): "synthetic reviewer"})
     monkeypatch.setattr(approval, "OWNERS", {sha256(fake_keys[1]).hexdigest(): "synthetic owner"})
     # This is an isolated parser probe. These bytes are not keys or valid signatures.

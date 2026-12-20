@@ -202,6 +202,7 @@ def test_single_browser_draft(monkeypatch, provider):
                     raise ValueError("Browser grant changed")
                 base.launched_deadline(current.approval)
                 _match_preflight(a, self.preflight, self.url, self.root)
+                return current.approval.gpu_uuid
 
             @contextmanager
             def _execution(self, docker, nonce):

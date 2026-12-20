@@ -29,10 +29,14 @@ class WorkerContainerAdapter:
     def _execution(self, docker, nonce):
         if self.profile.mode != "fake":
             raise LocalImageUncertain
-        yield None, [True]
+        yield None, [True], None
 
     def _observe(self, event, values):
         pass
+
+    def _before_load(self, evidence, device):
+        if self.profile.mode != "fake" or device is not None:
+            raise SandboxError("GPU load requires an authenticated preflight")
 
     @contextmanager
     def _docker(self):
@@ -89,7 +93,7 @@ class WorkerContainerAdapter:
 
         container = process = None
         try:
-            with self._docker() as docker, self._execution(docker, nonce) as (model, confirmed):
+            with self._docker() as docker, self._execution(docker, nonce) as (model, confirmed, device):
                 try:
                     mode = self.profile.mode
                     docker.verify_image(self.profile.image, mode, self.profile.wheel_lock_sha256)
@@ -98,10 +102,10 @@ class WorkerContainerAdapter:
                         raise LocalImageCanceled
                     launching("creating", daemon_id=docker.daemon_id)
                     confirmed[0] = False
-                    container = docker.create(self._name(nonce), nonce.hex, self.profile.image, mode, model)
+                    container = docker.create(self._name(nonce), nonce.hex, self.profile.image, mode, model, device)
                     launching("created", container_id=container)
                     spec = self._inspect(docker, container, nonce)
-                    if not _spec_valid(spec, self.profile.image, nonce.hex, mode, model, docker.apparmor):
+                    if not _spec_valid(spec, self.profile.image, nonce.hex, mode, model, docker.apparmor, device):
                         raise SandboxError("Container configuration failed validation")
                     docker.confirm_daemon()
                     launching("running")
@@ -111,7 +115,16 @@ class WorkerContainerAdapter:
                     seccomp, apparmor, landlock = SECURITY.unpack(receive(Op.PROBE, Op.PROVED))
                     if seccomp < 2 or apparmor != int(docker.apparmor) or landlock < 3:
                         raise SandboxError("Container did not prove its isolation")
-                    self._observe("sandbox", (seccomp, apparmor, landlock))
+                    evidence = (seccomp, apparmor, landlock)
+                    self._before_load(evidence, device)
+                    if device is not None:
+                        docker.confirm_daemon()
+                        running = self._inspect(docker, container, nonce)
+                        if not running["State"]["Running"] or not _spec_valid(
+                            running, self.profile.image, nonce.hex, mode, model, docker.apparmor, device,
+                        ):
+                            raise SandboxError("Running GPU mapping or sandbox changed before load")
+                    self._observe("sandbox", evidence)
                     self._observe("loaded", METRICS.unpack(receive(Op.LOAD, Op.READY)))
                     visual = Request(int(request.subject is VisualSubject.COFFEE),
                                      int(request.palette is VisualPalette.AMBER), request.seed)

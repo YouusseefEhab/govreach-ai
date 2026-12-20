@@ -1,6 +1,6 @@
 """Authentication and durable consumption for the operator-only Stage 3E runner."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -66,14 +66,49 @@ def _verify_signature(key, signature, message):
         raise ValueError("Invalid Stage 3E signature") from None
 
 
-def machine_id():
+def _reviewed_host_binding(machine, inventory):
+    # A single NVIDIA device on the reviewed laptop. Never log its UUID.
+    match = re.fullmatch(
+        rb"0, GPU-([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}), "
+        rb"NVIDIA GeForce RTX 3060 Laptop GPU, 6144, 610\.60\r?\n?", inventory,
+    )
+    if not match or not UUID(match[1].decode("ascii")).int:
+        raise ValueError("Expected exactly the reviewed laptop GPU and driver")
+    digest = sha256(b"marketpilot-stage3e-windows-gpu-v1\0" + machine.bytes + inventory.rstrip(b"\r\n")).hexdigest()
+    return digest, UUID(match[1].decode("ascii"))
+
+
+def _host_binding():
     if os.name != "nt":
         raise ValueError("Stage 3E hardware approval is limited to the Windows review host")
+    import ctypes
     import winreg
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0,
                        winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
         value = UUID(winreg.QueryValueEx(key, "MachineGuid")[0])
-    return sha256(b"marketpilot-stage3e-windows\0" + value.bytes).hexdigest()
+    # Windows NVML needs ProgramFiles. Do not forward the caller's search path.
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion", 0,
+                       winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+        programs = winreg.QueryValueEx(key, "ProgramFilesDir")[0]
+    directory = ctypes.create_unicode_buffer(32768)
+    if not 0 < ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory)) < len(directory):
+        raise ValueError("Windows system directory is unavailable")
+    system = Path(directory.value)
+    try:
+        inventory = subprocess.check_output(
+            [str(system / "nvidia-smi.exe"), "--query-gpu=index,uuid,name,memory.total,driver_version",
+             "--format=csv,noheader,nounits"],
+            cwd=system, env={"SystemRoot": str(system.parent), "ProgramFiles": programs}, stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Cannot verify the reviewed GPU") from None
+    return _reviewed_host_binding(value, inventory)
+
+
+def machine_id():
+    # Only the digest goes into describe and the two-party signed payload.
+    return _host_binding()[0]
 
 
 def committed_revision():
@@ -102,6 +137,7 @@ class Approval:
     expires: float
     wall_seconds: int
     cases: tuple[str, ...]
+    gpu_uuid: UUID = field(repr=False)
 
     def assert_current(self):
         if time() >= self.expires or sha256(_json(_external(self.path), limit=8192)).hexdigest() != self.fingerprint:
@@ -148,9 +184,11 @@ def _authenticate(path, fields, domain, reviewers, owners):
 
 def _binding(path, raw, payload):
     candidate = REAL_CONTAINER_CANDIDATE
+    # The Docker selector and the signed digest must come from the same observation.
+    host_id, gpu_uuid = _host_binding()
     if (payload["image"] != candidate.image
             or payload["profile_digest"] != candidate.digest or payload["commit"] != committed_revision()
-            or payload["host_id"] != machine_id() or not _uuid(payload["approval_id"]) or not _uuid(payload["ledger_id"])
+            or payload["host_id"] != host_id or not _uuid(payload["approval_id"]) or not _uuid(payload["ledger_id"])
             or type(payload["wall_seconds"]) is not int or not 60 < payload["wall_seconds"] <= MAX_SECONDS
             or not isinstance(payload["expires_at"], str)
             or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", payload["expires_at"])
@@ -166,7 +204,7 @@ def _binding(path, raw, payload):
         raise ValueError("Stage 3E requires a unique approved isolation root")
     result = Approval(path, sha256(raw).hexdigest(), payload["approval_id"], payload["ledger_id"], root, payload["root_id"],
                       payload["daemon_id"], payload["postgres_id"], payload["system_id"], payload["endpoint"],
-                      expires, payload["wall_seconds"], tuple(payload["cases"]))
+                      expires, payload["wall_seconds"], tuple(payload["cases"]), gpu_uuid)
     result.assert_current()
     return result
 
