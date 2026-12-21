@@ -12,7 +12,7 @@ from .bundle import HERE, _json
 
 # Provision only the confirmed SHA-256 of the owner's raw Ed25519 public key
 # in a separate reviewed commit. Never learn it from the grant or environment.
-OWNER_SHA256 = ""
+OWNER_SHA256 = "a3fe45adff0191664428a167139f7cb632f235f9e396f5949bf07eed47beaf12"
 DOMAIN = b"marketpilot.browser.local-mvp.v1\n"
 SCOPE = "local-mvp-disposable-https-v1"
 FIELDS = (browser.FIELDS - {"independent_reviewer"}) | {"issued_at", "risk_acceptance", "risk_review_sha256"}
