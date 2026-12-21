@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import ctypes as ct
 from ctypes import wintypes as win
 import os
+from pathlib import Path
 import subprocess
 import sys
 from time import monotonic
@@ -70,11 +71,25 @@ runpy.run_module(sys.argv[0], run_name='__main__', alter_sys=True)
 """
 
 
+def _interpreter(environment):
+    if os.name != "nt" or sys.prefix == sys.base_prefix:
+        return sys.executable, environment
+    # The Windows venv redirector would become the interpreter's parent.
+    # Reproduce its venv selection without inserting a process into the chain.
+    base = Path(sys._base_executable)
+    if (not base.is_absolute() or base != Path(sys.base_prefix) / "python.exe"
+            or Path(sys.executable) != Path(sys.prefix) / "Scripts" / "python.exe"
+            or any(key.upper() == "__PYVENV_LAUNCHER__" for key in environment)):
+        raise ValueError("Unexpected Windows watchdog interpreter configuration")
+    return str(base), {**environment, "__PYVENV_LAUNCHER__": sys.executable}
+
+
 def run_bounded(module, arguments, *, cwd, environment, deadline):
+    executable, environment = _interpreter(environment)
     child = None
     try:
         with _kill_on_close_job() as assign:
-            child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", _BOOTSTRAP, module, *arguments],
+            child = subprocess.Popen([executable, "-I", "-S", "-B", "-c", _BOOTSTRAP, module, *arguments],
                                      cwd=cwd, env=environment, stdin=subprocess.PIPE, close_fds=True)
             try:
                 assign(child.pid)

@@ -5,8 +5,12 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from secrets import token_hex
+import sqlite3
+import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep, time
+from types import SimpleNamespace
 from uuid import uuid4
 
 from alembic import command
@@ -90,6 +94,61 @@ def test_scope_tamper_and_replay_fail_closed(gpu_module, tmp_path, monkeypatch):
     root.mkdir()
     with pytest.raises(ValueError, match="isolation directory"):
         grant.assert_current()
+
+
+@pytest.mark.skipif(os.name != "nt" or sys.prefix == sys.base_prefix, reason="Windows venv redirector")
+@pytest.mark.parametrize("redirector", [True, False], ids=["original-rejected", "direct-accepted"])
+def test_watchdog_windows_venv_parent_claim(gpu_module, tmp_path, monkeypatch, redirector):
+    from local_ai_linux import stage3e_approval as approval, stage3e_watchdog as watchdog
+
+    ledger = tmp_path / "state" / "runs.sqlite3"
+    monkeypatch.setattr(approval, "ledger_path", lambda: ledger)
+    grant = SimpleNamespace(ledger_id=approval.initialize_ledger(), approval_id=uuid4().hex,
+                            fingerprint=token_hex(32), expires=time() + 120, assert_current=lambda: None)
+    env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP") if key in os.environ}
+    env["MARKETPILOT_STAGE3E_WATCHDOG_TOKEN"] = token_hex(32)
+    approval.consume(grant, env["MARKETPILOT_STAGE3E_WATCHDOG_TOKEN"], time() + 60)
+    if redirector:
+        # Reproduce only the former executable choice, with identical supervision.
+        monkeypatch.setattr(watchdog, "_interpreter", lambda environment: (sys.executable, environment))
+    probe = tmp_path / "parent_probe.py"
+    probe.write_text("""
+import json, os, sys, pytest
+from pathlib import Path
+from types import SimpleNamespace
+repo, ledger, grant = sys.argv[1:]
+sys.path[:0] = [repo, str(Path(repo) / "backend")]
+from local_ai_linux import stage3e_approval as approval
+approval.ledger_path = lambda: Path(ledger)
+assert Path(pytest.__file__).is_relative_to(sys.prefix)
+Path("observed.json").write_text(json.dumps([os.getpid(), os.getppid(), sys.prefix, sys.executable,
+                                             sys._base_executable]), encoding="ascii")
+try:
+    approval.launched_deadline(SimpleNamespace(**json.loads(grant)))
+except ValueError as exc:
+    if str(exc) != "Stage 3E watchdog or replay claim does not match":
+        raise
+    raise SystemExit(42)
+""", encoding="ascii")
+    fields = {k: getattr(grant, k) for k in ("ledger_id", "approval_id", "fingerprint", "expires")}
+    args = [str(Path(__file__).resolve().parents[2]), str(ledger), json.dumps(fields)]
+    result = watchdog.run_bounded(probe.stem, args, cwd=tmp_path, environment=env, deadline=monotonic() + 20)
+    assert result == (42 if redirector else 0)
+    pid, parent, *identity = json.loads((tmp_path / "observed.json").read_text(encoding="ascii"))
+    assert identity == [sys.prefix, sys.executable, sys._base_executable]
+    assert (parent == os.getpid()) == (not redirector)
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT pid, child FROM claims").fetchall() == [(os.getpid(), None if redirector else pid)]
+    with pytest.raises(ValueError, match="already been consumed"):
+        approval.assert_unused(grant)
+
+
+@pytest.mark.skipif(os.name != "nt" or sys.prefix == sys.base_prefix, reason="Windows venv redirector")
+def test_watchdog_rejects_venv_override(gpu_module):
+    from local_ai_linux.stage3e_watchdog import _interpreter
+
+    with pytest.raises(ValueError, match="interpreter configuration"):
+        _interpreter({"__PyVenv_Launcher__": "unexpected.exe"})
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Object verification")
