@@ -851,7 +851,11 @@ if ($LASTEXITCODE) { throw 'Build failed' }
    case-sensitive strings, fingerprints and digests must match. No additional
    or duplicate members. No BOM. Never sign placeholders. No signing data goes
    in the UI directory. Commit, image and profile cover the exact fixed bakery
-   snapshot, protocol, model manifest and wheel lock. The synthetic fixture
+   snapshot, protocol, model manifest and wheel lock. The current fixture uses
+   the reviewed protocol's coffee cup category for “Coffee at the bakery”.
+   Earlier pastry-box grants do not apply. Obtain a fresh signature for this
+   exact build and scope. The worker requires loopback Ollama with an empty
+   loaded-model list while it owns the exclusive GPU hold. The synthetic fixture
    uses one English square still, blue theme, no input media and one GPU
    attempt. The 512×512 frame receives the pinned typography and is returned
    to 512×512 before canonical PNG storage. No image retry or revision.
@@ -911,7 +915,7 @@ if ($LASTEXITCODE) { throw 'Authorization denied' }
    child. The child revalidates evidence before DDL, uses the guarded migration
    connection and serves only signed UI bytes plus the existing API on loopback.
    In a fresh isolated browser profile open the signed origin, log in as
-   `owner@browser.example.test`, open Synthetic pastry box, use the seeded plan
+   `owner@browser.example.test`, open Synthetic bakery coffee, use the seeded plan
    and select English, 1:1, no reference, then **Queue image** once.
    Stop if the UI offers simulated generation instead. The request nonce is server-side and
    separate from the UI idempotency key. Before container create the ledger

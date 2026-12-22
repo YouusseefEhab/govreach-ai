@@ -88,8 +88,8 @@ def store(tmp_path, monkeypatch):
     return LocalAssetStore(root)
 
 
-def create_plan(client):
-    campaign = client.post("/api/v1/campaigns", json=MARKETING)
+def create_plan(client, **changes):
+    campaign = client.post("/api/v1/campaigns", json={**MARKETING, **changes})
     assert campaign.status_code == 201, campaign.text
     path = f"/api/v1/campaigns/{campaign.json()['id']}/creative"
     saved = client.post(path + "-plans", json={"theme": "blue"})

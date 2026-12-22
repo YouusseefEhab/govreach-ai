@@ -115,6 +115,8 @@ class Settings(BaseSettings):
     creative_video_enabled: bool = False
     creative_video_limits: CreativeLimits = CreativeLimits(user_daily=30, business_daily=60, global_daily=120,
                                                           user_active=1, business_active=1, global_active=2)
+    marketing_text_provider: Literal["ollama", "disabled", "gemini"] = "ollama"
+    ollama_timeout_seconds: float = Field(default=90, gt=0, le=120)
     gemini_api_key: SecretStr = SecretStr("")
     gemini_model: str = Field(default="gemini-3.5-flash-lite", min_length=1)
     gemini_timeout_seconds: float = Field(default=90, gt=0, le=120)

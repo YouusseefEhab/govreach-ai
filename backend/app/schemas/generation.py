@@ -37,6 +37,16 @@ class TextPackage(BaseModel):
     call_to_action: str = Field(min_length=1, max_length=200)
 
 
+class MarketingTextPackage(TextPackage):
+    """Planning fields are drafts for review, never executable media instructions."""
+
+    strategy: str = Field(min_length=1, max_length=500)
+    target_audience: str = Field(min_length=1, max_length=300)
+    objectives: str = Field(min_length=1, max_length=400)
+    image_prompt: str = Field(min_length=1, max_length=600)
+    video_script: str = Field(min_length=1, max_length=800)
+
+
 class GeneratedTextResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -44,7 +54,7 @@ class GeneratedTextResponse(BaseModel):
     language: OutputLanguage
     content_type: Literal["text_package"] = "text_package"
     review_status: Literal["draft"] = "draft"
-    content: TextPackage
+    content: MarketingTextPackage | TextPackage
 
 
 class TextGenerationResponse(BaseModel):

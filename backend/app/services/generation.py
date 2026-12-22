@@ -5,11 +5,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models.campaign import Campaign
+from app.providers.ollama import OllamaTextProvider, PROMPT_VERSION as QWEN_PROMPT_VERSION
 from app.providers.text import GenerationError, TextProvider
 from app.repositories import campaign as campaign_repository
 from app.repositories import generated_content as content_repository
 from app.schemas.generation import (
     CampaignAudienceGenerationRequest,
+    MarketingTextPackage,
     TextGenerationRequest,
     TextPackage,
 )
@@ -111,6 +113,9 @@ def generate_text(
     if is_marketing:
         system_instruction = MARKETING_SYSTEM_INSTRUCTION
         prompt_version = MARKETING_PROMPT_VERSION
+        if isinstance(provider, OllamaTextProvider):
+            system_instruction = system_instruction.replace("five-field schema", "marketing schema")
+            prompt_version = QWEN_PROMPT_VERSION
         source_references = []
         inputs = _marketing_inputs(campaign, request, sorted(languages))
     else:
@@ -142,7 +147,8 @@ def generate_text(
     try:
         if not isinstance(packages, dict) or set(packages) != languages:
             raise ValueError("Language mismatch")
-        packages = {language: TextPackage.model_validate(package) for language, package in packages.items()}
+        schema = MarketingTextPackage if isinstance(provider, OllamaTextProvider) else TextPackage
+        packages = {language: schema.model_validate(package) for language, package in packages.items()}
     except (ValueError, ValidationError):
         raise GenerationError(502, "Generated content does not match the campaign requirements") from None
     try:
@@ -157,6 +163,8 @@ def generate_text(
         {**inputs, "provider": provider_name, "model": model, "prompt_version": prompt_version}
         if is_marketing else None
     )
+    if is_marketing and isinstance(provider, OllamaTextProvider):
+        input_snapshot["inference"] = provider.metrics
     try:
         current_tenant = get_tenant(db, tenant.business_id, tenant.user_id, tenant.session_id, for_write=True)
         if campaign_repository.get_campaign_for_update(db, tenant.business_id, campaign_id) is None:

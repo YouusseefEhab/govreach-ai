@@ -367,6 +367,21 @@ test('marketing pending, saved, and safe error states are rendered', () => {
   assert.ok(keys.every((key) => /[\u0600-\u06ff]/.test(messages.ar[key])))
 })
 
+test('local planning fields are visible as escaped review text in Arabic drafts', () => {
+  const draft = content(1, 'arabic', 'latest', '2026-11-21T10:00:00Z')
+  draft.provider = 'ollama'
+  draft.model = 'qwen3:4b'
+  Object.assign(draft.content, {
+    strategy: 'خطة الحملة', objectives: 'زيادة الزيارات', target_audience: 'العائلات',
+    image_prompt: '<img src="untrusted">', video_script: 'لقطة للمخبوزات',
+  })
+  const html = renderDetail(marketing, [draft])
+  assert.match(html, /dir="rtl"/)
+  assert.ok(html.includes('qwen3:4b') && html.includes('لقطة للمخبوزات'))
+  assert.ok(html.includes('&lt;img') && !html.includes('<img src="untrusted">'))
+  assert.ok(html.includes(messages.en['marketingGen.reviewPlan']))
+})
+
 test('latest bilingual drafts keep all fields and edit and review actions while history is read-only', () => {
   const html = renderDetail(marketing, [
     content(1, 'english', 'first', '2026-11-20T10:00:00Z'),

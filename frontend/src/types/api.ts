@@ -89,7 +89,9 @@ export interface GeneratedContent {
   language: OutputLanguage
   content_type: string
   review_status: ReviewStatus
-  content: TextPackage
+  content: TextPackage & Partial<Record<
+    'strategy' | 'target_audience' | 'objectives' | 'image_prompt' | 'video_script', string
+  >>
   provider: string
   model: string
   prompt_version: string

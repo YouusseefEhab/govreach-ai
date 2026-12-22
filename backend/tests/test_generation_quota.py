@@ -353,6 +353,7 @@ def test_screening_bounds_and_structured_header_pairs():
 
 
 def test_full_campaign_payload_with_unverified_cost_stops_before_reserving(actors, security_engine, monkeypatch):
+    monkeypatch.setattr(settings, "marketing_text_provider", "gemini")
     monkeypatch.setattr(settings, "gemini_api_key", SecretStr("synthetic-only"))
     monkeypatch.setattr(settings, "gemini_cost_bound", GeminiCostBound(
         model=settings.gemini_model, max_billable_input_tokens=1, max_billable_output_tokens=3000,

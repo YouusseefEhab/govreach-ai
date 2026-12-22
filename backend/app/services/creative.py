@@ -263,6 +263,16 @@ def make_plan(db, tenant, campaign, options):
     return saved
 
 
+def _local_subject(snapshot, container):
+    # The pinned inference protocol has just one concrete product. Never forward
+    # free-form campaign or LLM prompts, or substitute abstract art for a product.
+    if container is None or container.profile.mode != "gpu":
+        return VisualSubject.ABSTRACT
+    if snapshot.get("offer") in ("Coffee at the bakery", "قهوة في المخبز"):
+        return VisualSubject.COFFEE
+    raise LocalImageUnavailable("No reviewed product subject for this offer")
+
+
 def admit(db, tenant, campaign, options, key, *, retry_of=None, container=None):
     duration = options.duration_seconds
     video = duration is not None
@@ -306,6 +316,11 @@ def admit(db, tenant, campaign, options, key, *, retry_of=None, container=None):
     if options.input_asset_id is not None:
         source = _image_source(db, scope, options.input_asset_id, video=video)
     image_profile = _admission_profile(db, scope, options, retry_of, container)
+    if image_profile:
+        try:
+            _local_subject(plan["snapshot"], container)
+        except LocalImageUnavailable:
+            raise HTTPException(422, "No reviewed image subject matches this offer") from None
     now = clock(db)
     if _check_counts(db, tenant.user_id, tenant.business_id, day=now.date(), video=video, units=duration or 1):
         raise HTTPException(429, "Daily creative quota reached")
@@ -646,7 +661,7 @@ def _render_local_image(bind, claim, snapshot, container):
 
     digest = claim["local_image_profile_digest"]
     seed = int.from_bytes(sha256(claim["id"].bytes + bytes.fromhex(digest)).digest()[:8]) & MAX_SEED
-    request = BackgroundRequest(VisualSubject.ABSTRACT, VisualPalette(snapshot["theme"]), seed)
+    request = BackgroundRequest(_local_subject(snapshot, container), VisualPalette(snapshot["theme"]), seed)
     if container is None:
         deadline = monotonic() + (auth.as_utc(claim["lease_until"]) - auth.utc_now()).total_seconds() - 2
         background = render_fake(request, active, deadline)

@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.api.dependencies.auth import DatabaseSession
 from app.api.dependencies.tenant import TENANT_ERRORS, EditableCampaign, PrivateRoute, ReadableCampaign, ReadTenant, WriteTenant
 from app.models import GeneratedContent
-from app.providers.gemini import get_text_provider
+from app.api.dependencies.text import get_text_provider
 from app.providers.text import GenerationError, TextProvider
 from app.repositories import generated_content as contents
 from app.schemas.generation import (

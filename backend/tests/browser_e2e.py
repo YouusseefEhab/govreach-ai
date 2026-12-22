@@ -37,7 +37,7 @@ from app.creative_storage import LocalAssetStore
 from app.main import app
 from app.models import AuthSession, Business, Campaign, Membership, User
 from app.models.creative import reservations
-from app.providers.gemini import get_text_provider
+from app.api.dependencies.text import get_text_provider
 from app.providers.text import GenerationError
 from app.services.auth import resolve_session
 from app.services import creative

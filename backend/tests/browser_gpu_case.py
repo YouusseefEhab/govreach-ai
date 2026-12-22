@@ -44,19 +44,19 @@ def seed(engine, grant, password_hash):
         db.flush()
         language = "both" if grant.includes_video else "english"
         db.add(Campaign(id=grant.campaign, business_id=grant.business, campaign_type="marketing", domain="marketing",
-                        title="Synthetic pastry box", business_name=business.display_name, language=language,
-                        offer_summary="Pastry box for pickup", objective="Show the pastry box",
+                        title="Synthetic bakery coffee", business_name=business.display_name, language=language,
+                        offer_summary="Coffee at the bakery", objective="Show a cup of coffee",
                         target_audience="Synthetic visitors", status="draft", channels=[]))
         db.flush()
         plan = grant.plan
         snapshot = {"version": 2, "theme": "blue", "locale": language, "business_name": business.display_name,
-                    "offer": "Pastry box for pickup", "objective": "Show the pastry box",
+                    "offer": "Coffee at the bakery", "objective": "Show a cup of coffee",
                     "audience": "Synthetic visitors", "brief": ""}
         if grant.includes_video:
             # The signed commit fixes these strings. No browser-provided copy.
             snapshot.update(
-                video_english_copy=creative.validate_copy("A box of pastries", "Order yours for pickup at Synthetic Bakery.", rtl=False),
-                arabic_copy=creative.validate_arabic_copy("علبة معجنات", "اطلب علبتك واستلمها من Synthetic Bakery."),
+                video_english_copy=creative.validate_copy("Coffee at the bakery", "Visit Synthetic Bakery for a cup of coffee.", rtl=False),
+                arabic_copy=creative.validate_arabic_copy("قهوة في المخبز", "تعالى جرّب القهوة في Synthetic Bakery."),
                 arabic_copy_source="editor",
             )
         db.execute(plans.insert().values(

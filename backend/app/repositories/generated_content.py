@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.models.campaign import Campaign
 from app.models.generated_content import GeneratedContent
-from app.schemas.generation import ContentUpdate, OutputLanguage, TextGenerationRequest, TextPackage
+from app.schemas.generation import ContentUpdate, MarketingTextPackage, OutputLanguage, TextGenerationRequest, TextPackage
 
 
 def save_text_generation(
@@ -33,7 +33,8 @@ def save_text_generation(
         raise ValueError("Generated languages must exactly match the campaign language")
 
     # Validate every variant before adding any rows to the session.
-    validated = {language: TextPackage.model_validate(package).model_dump() for language, package in packages.items()}
+    schema = MarketingTextPackage if provider == "ollama" else TextPackage
+    validated = {language: schema.model_validate(package).model_dump() for language, package in packages.items()}
     generation_id = uuid4()
     created_at = datetime.now(timezone.utc)
     if input_snapshot is None:
@@ -111,7 +112,8 @@ def update_content(db: Session, content: GeneratedContent, data: ContentUpdate) 
         if data.content is not None:
             merged = {**content.content, **data.content.model_dump(exclude_unset=True)}
             # Reassign JSON instead of mutating it in place so SQLAlchemy persists it.
-            content.content = TextPackage.model_validate(merged).model_dump()
+            schema = MarketingTextPackage if content.provider == "ollama" else TextPackage
+            content.content = schema.model_validate(merged).model_dump()
             content.review_status = "draft"
         elif data.review_status is not None:
             content.review_status = data.review_status

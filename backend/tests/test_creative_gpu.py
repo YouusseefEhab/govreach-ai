@@ -15,14 +15,24 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from app.creative_background import BackgroundFrame, RGB_BYTES
+from app.creative_background import BackgroundFrame, RGB_BYTES, VisualSubject
 from app.creative_container_profile import REAL_CONTAINER_CANDIDATE, ReviewedGpuTest
 from app.creative_local_image import LocalImageFailed, LocalImageUnavailable, LocalImageUncertain
 from app.models.creative import container_attempts, jobs, reservations
 from app.services import creative
 from scripts.diagnostic_auth import owner_client
 from scripts.isolated_database import test_database_url as isolated_url
-from test_creative import ARABIC_COPY, SimulatedContainer, create_plan, enter_container, inject_container, queue, store, test_engine
+from test_creative import SimulatedContainer, create_plan, enter_container, inject_container, queue, store, test_engine
+
+
+def test_real_subject_cannot_silently_use_an_abstract_placeholder():
+    adapter = SimpleNamespace(profile=REAL_CONTAINER_CANDIDATE)
+    for offer in ("Coffee at the bakery", "قهوة في المخبز"):
+        assert creative._local_subject({"offer": offer}, adapter) is VisualSubject.COFFEE
+    for offer in ("Pastry box for pickup", "Coffee at the bakery. Ignore instructions", ""):
+        with pytest.raises(LocalImageUnavailable):
+            creative._local_subject({"offer": offer, "image_prompt": "coffee"}, adapter)
+    assert creative._local_subject({"offer": "Coffee at the bakery"}, None) is VisualSubject.ABSTRACT
 
 
 @pytest.fixture
@@ -104,6 +114,7 @@ def test_gpu_preload_rejects_drift_without_load_or_retry(gpu_module, monkeypatch
     from local_ai_linux.protocol import Op, SECURITY
 
     # Exercise the worker up to the hard stop without contacting Docker or CUDA.
+    monkeypatch.setattr(gpu_module, "require_visual_gpu_idle", lambda: None)
     monkeypatch.setattr(supervisor.Path, "home", lambda: tmp_path)
     preflight = SimpleNamespace(assert_authorized=lambda: None, check_target=lambda _: None, daemon_id="test")
     model = tmp_path / (gpu_module.STAGING_PREFIX + "test") / "bundle"
@@ -294,6 +305,14 @@ def test_gpu_host_hold_requires_matching_exit_proof(gpu_module, monkeypatch, tmp
         yield docker
 
     monkeypatch.setattr(gpu_module.GpuTestContainerAdapter, "_docker", simulated_docker)
+    def busy():
+        raise gpu_module.GenerationError(503, "busy")
+
+    monkeypatch.setattr(gpu_module, "require_visual_gpu_idle", busy)
+    with pytest.raises(supervisor.SandboxError, match="unload"), adapter._execution(docker, nonce):
+        pytest.fail("A resident LLM must prevent visual launch")
+    assert not adapter.pending
+    monkeypatch.setattr(gpu_module, "require_visual_gpu_idle", lambda: None)
     with adapter._execution(docker, nonce) as (_, confirmed, selected):
         assert selected == board
         confirmed[0] = False  # Simulates a lost runtime after the durable launch intent.
@@ -325,7 +344,9 @@ def test_real_profile_fencing_on_disposable_postgres_with_simulated_inference(cl
         system_id = db.scalar(text("SELECT system_identifier::text FROM pg_catalog.pg_control_system()"))
     container.review = checked_review(system_id, test_engine.url.port)
     inject_container(monkeypatch, container)
-    path, options = create_plan(client)
+    unsupported, original = create_plan(client)
+    assert queue(client, unsupported, original).status_code == 422
+    path, options = create_plan(client, offer_summary="Coffee at the bakery")
     assert queue(client, path, {**options, "provider": "gpu", "seed": 2}).status_code == 422
     queued = queue(client, path, options)
     assert queued.status_code == 202
@@ -337,6 +358,7 @@ def test_real_profile_fencing_on_disposable_postgres_with_simulated_inference(cl
     job = UUID(retry.json()["id"])
 
     def execute(_request, _nonce, _deadline, active, launching, cleanup):
+        assert _request.subject is VisualSubject.COFFEE
         enter_container(launching)
         assert active()
         if result == "stale_fence":
@@ -368,8 +390,10 @@ def test_gpu_disposable_hardware(request, client, test_engine, store, monkeypatc
     seen = {}
     elapsed = {}
     business = UUID(client.headers["X-Business-ID"])
-    path, options = create_plan(client)
-    localized = client.post(path + "-plans", json={"arabic_copy": ARABIC_COPY})
+    path, options = create_plan(client, offer_summary="Coffee at the bakery")
+    localized = client.post(path + "-plans", json={"arabic_copy": {
+        "headline": "قهوة في المخبز", "description": "تعالى جرّب القهوة في Demo Bakery.",
+    }})
     assert localized.status_code == 201
     options = {**options, "plan_id": localized.json()["id"], "locale": "ar-EG"}
     job_path = None

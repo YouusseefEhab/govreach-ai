@@ -6,7 +6,13 @@ from decimal import Decimal
 from unicodedata import normalize
 
 from app.providers.text import GenerationError
-from app.schemas.generation import TextPackage
+from app.schemas.generation import MarketingTextPackage, TextPackage
+
+
+_PRODUCT_CLAIMS = (
+    re.compile(r"\b(?:healthy|healthier|[وف]?(?:ال)?صحي[ةه]?)\b", re.IGNORECASE),
+    re.compile(r"\b(?:handmade|handcrafted|hand-crafted|[وف]?(?:ال)?مصنوع[ةه]?\s+يدوي[اً]*)\b", re.IGNORECASE),
+)
 
 
 _NUMBERS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬٪", "01234567890123456789.,%")
@@ -70,6 +76,12 @@ def _claims(text: str, *, reference: bool = False) -> set[tuple[str, Decimal | s
 
 def validate_marketing_drafts(packages: Iterable[TextPackage], offer_summary: str | None) -> None:
     supported = _claims(offer_summary or "", reference=True)
+    packages = list(packages)
+    for package in packages:
+        if isinstance(package, MarketingTextPackage):
+            text = "\n".join(package.model_dump().values())
+            if any(rule.search(text) and not rule.search(offer_summary or "") for rule in _PRODUCT_CLAIMS):
+                raise GenerationError(502, "Check the campaign offer for unsupported product claims.")
     if any(_claims(text) - supported for package in packages for text in package.model_dump().values()):
         raise GenerationError(
             502,

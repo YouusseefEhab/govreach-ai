@@ -107,8 +107,3 @@ class GeminiTextProvider:
                     503, "Gemini credentials or model access need checking", provider_finished=True,
                 ) from None
             raise GenerationError(503, "Gemini is unavailable; try again later") from None
-
-
-def get_text_provider() -> GeminiTextProvider:
-    """FastAPI dependency; replace with a fake provider in tests."""
-    return GeminiTextProvider()

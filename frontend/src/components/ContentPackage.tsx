@@ -14,6 +14,8 @@ const FIELD_KEYS: (keyof TextPackage)[] = [
   'call_to_action',
 ]
 
+const PLAN_KEYS = ['strategy', 'target_audience', 'objectives', 'image_prompt', 'video_script'] as const
+
 export default function ContentPackage({
   content,
   readOnly = false,
@@ -83,6 +85,18 @@ export default function ContentPackage({
           </div>
         ))}
 
+        {content.content.strategy && (
+          <section>
+            <h3>{t('marketingGen.plan')} · <bdi>{content.model}</bdi></h3>
+            <p className="muted">{t('marketingGen.reviewPlan')}</p>
+            {PLAN_KEYS.map((key) => (
+              <div key={key} className="pkg__field">
+                <strong>{t(`field.${key}`)}</strong>
+                <span className="v">{content.content[key]}</span>
+              </div>
+            ))}
+          </section>
+        )}
         {content.source_references.length > 0 && (
           <div className="sources" style={{ marginTop: 6 }}>
             <div className="muted" style={{ fontSize: 12, fontWeight: 700 }}>

@@ -12,8 +12,8 @@ imply government endorsement.
 ## Current capabilities
 
 - Tenant-scoped campaign CRUD with pagination and validation.
-- Five-field text packages in Egyptian Arabic, English, or both.
-- Curated WHO summaries supplied to generation, with stored source provenance.
+- English and Egyptian Arabic marketing drafts with five editable copy fields and a local Qwen campaign plan.
+- Legacy traffic-safety packages retain the five original fields and curated WHO provenance.
 - Generation history and original campaign/request snapshots.
 - Partial editing and independent approval/rejection of each language.
 - Edited packages reset to draft for another review.
@@ -43,7 +43,7 @@ same-origin HTTPS stack and the checks required before admitting real users.
 | --- | --- |
 | API | Python 3.12, FastAPI, Pydantic |
 | Database | PostgreSQL 16, SQLAlchemy, Alembic |
-| AI | Fake providers for verification, with live Gemini disabled |
+| AI | Local Ollama Qwen3 4B for development marketing, offline tests by default, live Gemini disabled |
 | Frontend | React, TypeScript, Vite |
 | Verification | pytest, API diagnostics, build/lint |
 
@@ -188,6 +188,7 @@ containing them continue to load.
 | `AUTH_VERIFICATION_TTL_SECONDS`, `AUTH_RESET_TTL_SECONDS` | 1800 and 900 seconds. |
 | `AUTH_LOGIN_LIMIT`, `AUTH_REGISTRATION_LIMIT`, `AUTH_VERIFICATION_LIMIT`, `AUTH_RECOVERY_LIMIT` | Optional JSON objects using `window_seconds`, `per_ip`, and `per_account`. See [authentication](#authentication-and-tenant-access) for defaults. |
 | `GENERATION_LIMITS` | Optional JSON object. See [generation limits](#generation-limits-and-cost-reservations). |
+| `MARKETING_TEXT_PROVIDER`, `OLLAMA_TIMEOUT_SECONDS` | Defaults to `ollama` in development. Use `disabled` to turn it off. Request timeout defaults to 90 seconds, maximum 120. Pilot marketing generation stays disabled. |
 | `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_TIMEOUT_SECONDS`, `GEMINI_COST_BOUND` | Keep the key empty and the cost bound unset. These settings cannot enable live dispatch. |
 
 The Compose file and local provisioning command are for loopback development.
@@ -245,6 +246,66 @@ snapshot. Keep internal budgets out of the brief and other generation inputs.
 Provider failures return controlled errors. A lost client connection does not
 prove server cancellation; inspect saved history before submitting again.
 
+### Local marketing drafts on Windows
+
+Run Ollama, the API and any authorized visual worker as the same local Windows
+user. The API accepts only the loopback listener at `127.0.0.1:11434` and the
+installed `qwen3:4b` Q4_K_M digest
+`359d7dd4bcdab3d86b87d73ac27966f4dbb9f5efdfcc75d34a8764a09474fae7`.
+It does not pull models, use environment proxies, follow redirects or retry.
+Keep this local service private. Do not expose it through Vite or a tunnel.
+
+If Ollama is already running, check it first. Only when starting a dedicated
+Ollama process, use these process-local settings in its PowerShell window.
+
+```powershell
+$env:OLLAMA_HOST = '127.0.0.1:11434'
+$env:OLLAMA_NO_CLOUD = '1'
+$env:OLLAMA_NUM_PARALLEL = '1'
+$env:OLLAMA_MAX_LOADED_MODELS = '1'
+ollama serve
+```
+
+From the repository root in a separate PowerShell window, check the listener
+and pinned model without loading it. The optional test sends four synthetic
+bilingual campaigns through authenticated FastAPI and disposable SQLite.
+
+```powershell
+Set-Location backend
+.\.venv\Scripts\python.exe -m scripts.check_ollama
+$env:MARKETPILOT_TEST_OLLAMA = '1'
+try {
+    .\.venv\Scripts\python.exe -m pytest -q -s tests/test_ollama.py::test_local_campaign
+} finally {
+    Remove-Item Env:MARKETPILOT_TEST_OLLAMA
+}
+```
+
+In a marketing campaign choose English, Arabic or both. For precise product
+names supply both wordings in **Offer summary**, for example
+`Green ceramic mugs | مجات سيراميك خضرا`. Choose **Generate draft**. Inspect
+both languages for incorrect translations, invented claims and unnatural dialect.
+The five additional fields are read-only proposals. Approving text never runs
+an image or video model. Edit the brief and regenerate to revise the plan.
+Snapshots include the original offer, model digest, duration, token counts
+and available device memory before and after generation when measurable.
+These samples do not measure peak memory.
+
+The text worker and authorized visual worker share the exclusive
+`~/.marketpilot-stage3b/gpu.hold` marker. A busy slot fails immediately.
+Qwen requests unload on completion and checks the loaded-model list before
+release. A visual launch independently checks this list under the same hold.
+On an uncertain timeout or crash preserve the marker and reservation for
+operator investigation. Never manually clear them to retry. This coordinates
+MarketPilot processes only. Keep other GPU clients closed.
+
+The immutable visual protocol supports a coffee cup and abstract shapes.
+Real product rendering accepts only the fixed synthetic coffee offer in
+the reviewed fixture. Other products fail closed instead of receiving an
+abstract substitute. Any real test needs a fresh signed scope covering the
+changed build. Existing image and FFmpeg reviews stay private. AnimateDiff
+is deferred until a genuine product image passes visual review.
+
 ### Generation limits and cost reservations
 
 `GENERATION_LIMITS` accepts a JSON object. Fields omitted from the object use
@@ -288,6 +349,9 @@ and low thinking for the configured Gemini adapter. The adapter disables
 automatic continuation, tool calls, and retries, and permits one HTTP POST
 through its request hook. These controls are separate from billing verification.
 Fake-provider reservations exercise accounting without a provider charge.
+Ollama incurs no API fee. Each admitted local attempt reserves one micro-USD
+against the existing cumulative ceiling because the ledger requires a positive
+amount. This is internal accounting only. Daily and concurrent limits still apply.
 Reservations accumulate across days and are kept
 after errors, timeout, client disconnect, revocation, or failed persistence.
 A confirmed terminal result releases the concurrency slot. A crash or ambiguous

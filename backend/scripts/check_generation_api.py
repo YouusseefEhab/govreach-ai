@@ -12,7 +12,7 @@ from app.models import (
     AccountActionToken, AuthRateLimitBucket, AuthSession, Business, Campaign, GeneratedContent,
     GenerationQuotaState, GenerationReservation, Membership, User,
 )
-from app.providers.gemini import get_text_provider
+from app.api.dependencies.text import get_text_provider
 from app.schemas.generation import TextPackage
 from scripts.diagnostic_auth import owner_client
 from scripts.isolated_database import diagnostic_connection

@@ -26,7 +26,7 @@ with (
 from app.core.database import Base, get_db
 from app.main import app
 from app.models import GenerationQuotaState
-from app.providers.gemini import get_text_provider
+from app.api.dependencies.text import get_text_provider
 from app.schemas.generation import TextPackage
 from scripts.diagnostic_auth import owner_client
 
@@ -67,14 +67,20 @@ def pytest_collection_modifyitems(config, items):
 
 
 @pytest.fixture(autouse=True)
-def prevent_live_external_calls(monkeypatch):
+def prevent_live_external_calls(monkeypatch, request):
+    from app.providers import ollama
     from google import genai
 
     def blocked(*args, **kwargs):
-        raise AssertionError("Live Gemini and SMTP clients are forbidden in automated tests")
+        raise AssertionError("Unexpected live provider call")
 
     monkeypatch.setattr(genai, "Client", blocked)
     monkeypatch.setattr(smtplib, "SMTP_SSL", blocked)
+    local_test = (request.node.path.name == "test_ollama.py" and request.node.originalname == "test_local_campaign"
+                  and os.environ.get("MARKETPILOT_TEST_OLLAMA") == "1")
+    if not local_test and not request.node.get_closest_marker("stage3e_hardware"):
+        monkeypatch.setattr(ollama, "_client", blocked)
+        monkeypatch.setattr(ollama, "_loopback_only", blocked)
 
 
 class FakeTextProvider:

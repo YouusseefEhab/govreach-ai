@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.main import app
-from app.providers.gemini import get_text_provider
+from app.api.dependencies.text import get_text_provider
 from app.schemas.generation import SavedTextGenerationResponse
 from scripts.check_generation_api import FakeProvider, row_counts
 from scripts.diagnostic_auth import owner_client

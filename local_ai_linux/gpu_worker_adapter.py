@@ -14,6 +14,8 @@ from sqlalchemy import text
 
 from app.creative_container_profile import REAL_CONTAINER_CANDIDATE, ReviewedGpuTest
 from app.creative_local_image import LocalImageUncertain
+from app.providers.ollama import require_visual_gpu_idle
+from app.providers.text import GenerationError
 
 from .bundle import DIGEST, HERE, _json, _regular, verify_model
 from .stage3e_approval import launched_deadline, read_approval
@@ -152,6 +154,10 @@ class GpuTestContainerAdapter(WorkerContainerAdapter):
         confirmed = [True]
         try:
             with gpu_hold(nonce.hex, docker.daemon_id, self._name(nonce), confirmed):
+                try:
+                    require_visual_gpu_idle()
+                except GenerationError:
+                    raise SandboxError("Ollama unload not confirmed") from None
                 self.pending.add(nonce)
                 yield self.model, confirmed, device
         finally:

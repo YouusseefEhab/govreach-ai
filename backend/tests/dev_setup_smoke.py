@@ -18,7 +18,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.recovery_guard import PILOT_SCHEMA_REVISION
 from app.main import app
-from app.providers.gemini import get_text_provider
+from app.api.dependencies.text import get_text_provider
 from app.api.v1.auth import get_mail_keys
 from browser_e2e import FRONTEND, make_test_certificate, serve_loopback
 from postgres_integration import require_test_connection
