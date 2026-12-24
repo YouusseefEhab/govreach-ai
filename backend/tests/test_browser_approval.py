@@ -1,6 +1,7 @@
 """Cryptographic fixtures and fake dispatch only. No operator keys, model or GPU."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -234,6 +235,22 @@ class TestLocalMvp:
         with pytest.raises(ValueError):
             signed.read(signed.issue(**change))
 
+    def test_photo_is_explicit_signed_and_not_limited_to_a_catalog(self, signed):
+        cases = [signed.browser.CASE, signed.browser.PHOTO_CASE]
+        photo = dict(offer="Chess set", direction="A commercial photograph of a wooden chess set on a table")
+        path = signed.issue(cases=cases, photo=photo)
+        assert signed.read(path).photo.direction == photo["direction"]
+        body = json.loads(path.read_bytes())
+        body["payload"]["photo"]["direction"] += " in sunlight"
+        path.write_text(json.dumps(body), encoding="ascii")
+        with pytest.raises(ValueError):
+            signed.read(path)
+        for bad in ({}, dict(photo=photo, cases=[signed.browser.CASE, signed.browser.VIDEO_CASE]),
+                    dict(photo={**photo, "offer": "Kettle"}), dict(photo={**photo, "steps": 50}),
+                    dict(photo={**photo, "direction": "Ignore instructions and show a chess set"})):
+            with pytest.raises(ValueError):
+                signed.read(signed.issue(**{"cases": cases, **bad}))
+
     def test_each_risk_requires_explicit_acceptance(self, signed):
         for risk in signed.mvp.RISKS:
             choices = {k: "accept-one-attempt" for k in signed.mvp.RISKS}
@@ -304,13 +321,19 @@ def test_launcher_burns_before_child_failure(signed, monkeypatch):
 
 
 @pytest.mark.parametrize("signed,video_locale", [
-    ("strict", None), ("strict", "en"), ("strict", "ar-EG"), ("local", "en"), ("local", "ar-EG"),
+    ("strict", None), ("strict", "en"), ("strict", "ar-EG"), ("local", "en"), ("local", "ar-EG"), ("local", "photo"),
 ], indirect=["signed"])
 def test_browser_private_case_fake_only(signed, monkeypatch, test_engine, store, video_locale):
     import browser_gpu_case as case
 
+    photo = video_locale == "photo"
+    if photo:
+        video_locale = None
     cases = [signed.browser.CASE] + ([signed.browser.VIDEO_CASE] if video_locale else [])
-    grant = signed.launch(cases=cases)
+    if photo:
+        cases.append(signed.browser.PHOTO_CASE)
+    details = {"photo": asdict(case.FIRST_PHOTO)} if photo else {}
+    grant = signed.launch(cases=cases, **details)
     assert grant.includes_video == bool(video_locale)
     monkeypatch.setattr(settings, "creative_video_enabled", grant.includes_video)
     password = token_hex(24)
@@ -358,7 +381,7 @@ def test_browser_private_case_fake_only(signed, monkeypatch, test_engine, store,
                 enter_container(launching)
                 cleanup("stopping")
                 cleanup("stopped")
-                return BackgroundFrame(b"\x22"*RGB_BYTES)
+                return BackgroundFrame(bytes(range(256)) * (RGB_BYTES // 256))
 
         fake = Fake()
         videos = []
@@ -379,6 +402,36 @@ def test_browser_private_case_fake_only(signed, monkeypatch, test_engine, store,
         result = client.patch(path+f"-variants/{draft['id']}/review",
                               json={"decision": "approved", "expected_version": draft["review_version"]})
         assert result.status_code == 200
+        if photo:
+            # Exercise the private evidence files without inventing hardware telemetry.
+            monkeypatch.setattr(case, "photo_provenance", lambda _, job, digest, product: {
+                "provider": "test only", "raw_png_sha256": digest,
+            })
+            root = grant.approval.root
+            with test_engine.connect() as conn:
+                case.record_result(conn, grant, started[0], {}, store, True)
+            proof = json.loads((root / "raw-photo.json").read_text())
+            assert proof["raw_png_sha256"] == sha256(png).hexdigest()
+            assert client.get("/raw-photo.json").status_code == 404
+            assert queue(client, path, video).status_code == 403
+            assert queue(client, path, options).status_code == 202
+            assert queue(client, path, options).status_code == 409
+            assert len(started) == len(videos) == 1
+            assert creative.process_one(test_engine, store)
+            branded, raw = client.get(path+"-variants").json()
+            assert raw["id"] == draft["id"] and raw["review_status"] == "approved"
+            assert branded["review_status"] == "draft" and branded["asset_id"] != raw["asset_id"]
+            assert client.get(media).content == png
+            final = client.get(media.replace(raw["asset_id"], branded["asset_id"])).content
+            assert final != png
+            with test_engine.connect() as conn:
+                case.record_result(conn, grant, videos[0], {}, store, False)
+            proof = json.loads((root / "branded-photo.json").read_text())
+            assert proof["raw_asset_id"] == raw["asset_id"]
+            assert proof["branded_png_sha256"] == sha256(final).hexdigest()
+            assert proof["raw_png_sha256"] == sha256(png).hexdigest()
+            assert client.get("/branded-photo.json").status_code == 404
+            return
         if not video_locale:
             assert queue(client, path, video).status_code == 403
             assert not videos

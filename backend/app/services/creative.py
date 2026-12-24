@@ -31,6 +31,7 @@ from app.creative_media import (
     REFERENCE_MAX_BYTES, InvalidImage, arabic_copy_available, compose_creative, normalize, validate_arabic_copy, validate_copy,
 )
 from app.creative_storage import AssetStore, StorageError
+from app.product_photos import FIRST_PHOTO, PhotoRequest, Product
 from app.creative_video import DockerSandbox, InvalidVideo, TemplateVideoProvider, VideoExecutionUncertain, VideoProvider
 from app.models.creative import (
     ACTIVE_LOCAL_IMAGE_SLOT, assets, container_attempts, job_inputs, jobs, objects, plans, quota, reservations, reviews,
@@ -225,6 +226,8 @@ def make_plan(db, tenant, campaign, options):
             if len(json.dumps(with_copy).encode()) <= 8192:
                 snapshot = with_copy
                 break
+    english = (recent_approved_contents(db, tenant.business_id, campaign.id, "english")
+               if campaign.language in {"both", "english"} else [])
     if options.english_video_copy is not None:
         require_role(tenant, "owner")
         if not settings.creative_video_enabled or campaign.language == "arabic":
@@ -238,7 +241,7 @@ def make_plan(db, tenant, campaign, options):
         if len(json.dumps(snapshot).encode()) > 8192:
             raise HTTPException(422, "Creative plan is too large")
     elif settings.creative_video_enabled and campaign.language in {"both", "english"}:
-        for source in recent_approved_contents(db, tenant.business_id, campaign.id, "english"):
+        for source in english:
             if not isinstance(source.content, dict):
                 continue
             try:
@@ -250,6 +253,16 @@ def make_plan(db, tenant, campaign, options):
             if len(json.dumps(with_copy).encode()) <= 8192:
                 snapshot = with_copy
                 break
+    # Bind an approved, campaign-specific English proposal to this revision.
+    # Dispatch still requires an exact independent match to the signed photo.
+    for source in english:
+        product = _approved_product(snapshot, source)
+        if product:
+            bound = {**snapshot, "photo_content_id": source.id,
+                     "photo_direction_sha256": sha256(product.direction.encode("ascii")).hexdigest()}
+            if len(json.dumps(bound).encode()) <= 8192:
+                snapshot = bound
+            break
     revision = (db.scalar(select(func.max(plans.c.revision)).where(
         *scoped(plans, tenant.business_id, campaign.id),
     )) or 0) + 1
@@ -263,17 +276,42 @@ def make_plan(db, tenant, campaign, options):
     return saved
 
 
+def _approved_product(snapshot, source):
+    from app.providers.ollama import DIGEST, MODEL
+
+    data = source.input_snapshot
+    if (source.provider != "ollama" or source.model != MODEL or source.language != "english"
+            or source.review_status != "approved" or not isinstance(data, dict)
+            or not isinstance(data.get("inference"), dict) or data["inference"].get("digest") != DIGEST
+            or not isinstance(source.content, dict) or data.get("offer_summary") != snapshot["offer"]
+            or data.get("business_name") != snapshot["business_name"] or data.get("objective") != snapshot["objective"]
+            or (data.get("brief") or "") != snapshot["brief"]):
+        return None
+    try:
+        direction = source.content.get("image_prompt")
+        validate_provider_inputs({"image_prompt": direction})
+        return Product(snapshot["offer"].split("|")[0].strip(), direction)
+    except (GenerationError, ValueError):
+        return None
+
+
 def _local_subject(snapshot, container):
-    # The pinned inference protocol has just one concrete product. Never forward
-    # free-form campaign or LLM prompts, or substitute abstract art for a product.
     if container is None or container.profile.mode != "gpu":
         return VisualSubject.ABSTRACT
-    if snapshot.get("offer") in ("Coffee at the bakery", "قهوة في المخبز"):
-        return VisualSubject.COFFEE
-    raise LocalImageUnavailable("No reviewed product subject for this offer")
+    # Only the signed operator can supply the visual direction. A matching
+    # campaign proposal cannot independently grant permission to dispatch.
+    product = getattr(container, "approved_photo", FIRST_PHOTO)
+    if type(product) is Product and snapshot["offer"].split("|")[0].strip() == product.offer:
+        digest = sha256(product.direction.encode("ascii")).hexdigest()
+        if (snapshot.get("photo_direction_sha256") == digest
+                and (snapshot.get("photo_content_id") or snapshot.get("signed_photo") is True)):
+            return product
+        if product == FIRST_PHOTO and snapshot["offer"] == product.offer and "photo_direction_sha256" not in snapshot:
+            return product
+    raise LocalImageUnavailable("No matching authorized product photo")
 
 
-def admit(db, tenant, campaign, options, key, *, retry_of=None, container=None):
+def admit(db, tenant, campaign, options, key, *, retry_of=None, container=None, brand_photo=False):
     duration = options.duration_seconds
     video = duration is not None
     if video and not settings.creative_video_enabled:
@@ -313,10 +351,16 @@ def admit(db, tenant, campaign, options, key, *, retry_of=None, container=None):
         if video != (original_job["duration_seconds"] is not None):
             raise HTTPException(422, "A creative revision must use the original media format")
     source = None
+    if brand_photo and (video or retry_of or container or not options.input_asset_id or options.ratio != "1:1"):
+        raise HTTPException(409, "Invalid photo composition")
     if options.input_asset_id is not None:
-        source = _image_source(db, scope, options.input_asset_id, video=video)
+        source = _image_source(db, scope, options.input_asset_id, video=video, brand_photo=brand_photo)
     image_profile = _admission_profile(db, scope, options, retry_of, container)
+    if container is not None and container.profile.mode == "gpu" and not image_profile:
+        raise HTTPException(409, "A reviewed GPU reservation is required")
     if image_profile:
+        if options.ratio != "1:1" and container is not None and container.profile.mode == "gpu":
+            raise HTTPException(422, "Reviewed photos require a square plan")
         try:
             _local_subject(plan["snapshot"], container)
         except LocalImageUnavailable:
@@ -338,7 +382,7 @@ def admit(db, tenant, campaign, options, key, *, retry_of=None, container=None):
     if options.input_asset_id:
         db.execute(job_inputs.insert().values(
             business_id=tenant.business_id, campaign_id=campaign.id, job_id=ident, asset_id=options.input_asset_id,
-            asset_digest=source["digest"] if video else None,
+            asset_digest=source["digest"] if video or brand_photo else None,
         ))
     db.execute(reservations.insert().values(
         id=uuid4(), business_id=tenant.business_id, campaign_id=campaign.id,
@@ -356,11 +400,13 @@ def end(db, ident, state, now, *, error=None):
     ))
 
 
-def _image_source(db, scope, asset_id, *, video):
+def _image_source(db, scope, asset_id, *, video, brand_photo=False):
     asset = row(db, assets, *scope, asset_id)
     if asset["deleted_at"] is not None or asset["mime_type"] != "image/png":
         raise HTTPException(404, "Creative input is unavailable")
-    if asset["kind"] != "upload" and (not video or not db.scalar(select(variants.c.id).where(
+    if brand_photo and asset["kind"] != "generated":
+        raise HTTPException(404, "Generated photo required")
+    if asset["kind"] != "upload" and (not (video or brand_photo) or not db.scalar(select(variants.c.id).where(
         *scoped(variants, *scope), variants.c.asset_id == asset_id, variants.c.review_status == "approved",
     ))):
         raise HTTPException(404, "Creative input is unavailable")
@@ -376,10 +422,11 @@ def _job_source(db, claim):
     if saved is None:
         return None
     video = claim["duration_seconds"] is not None
-    source = _image_source(db, scope, saved["asset_id"], video=video)
-    if video and source["digest"] != saved["asset_digest"]:
+    photo = not video and saved["asset_digest"] is not None
+    source = _image_source(db, scope, saved["asset_id"], video=video, brand_photo=photo)
+    if (video or photo) and source["digest"] != saved["asset_digest"]:
         raise HTTPException(409, "Creative input is no longer available")
-    return source
+    return {**source, "brand_photo": photo}
 
 
 def _authorize_worker(db, claim):
@@ -414,6 +461,9 @@ def _claim(bind, container=None):
         if not settings.creative_video_enabled:
             eligible.append(jobs.c.duration_seconds.is_(None))
         accepted_profile = reservations.c.local_image_profile_digest.is_(None)
+        if container is not None and container.profile.mode == "gpu":
+            # Never take an ordinary template job on a signed photo dispatch.
+            accepted_profile = False
         if profile and not db.scalar(select(reservations.c.id).where(ACTIVE_LOCAL_IMAGE_SLOT)):
             accepted_profile = or_(accepted_profile, (
                 (reservations.c.local_image_profile_digest == profile)
@@ -661,19 +711,31 @@ def _render_local_image(bind, claim, snapshot, container):
 
     digest = claim["local_image_profile_digest"]
     seed = int.from_bytes(sha256(claim["id"].bytes + bytes.fromhex(digest)).digest()[:8]) & MAX_SEED
-    request = BackgroundRequest(_local_subject(snapshot, container), VisualPalette(snapshot["theme"]), seed)
+    subject = _local_subject(snapshot, container)
+    if container is not None and container.profile.mode == "gpu":
+        if claim["ratio"] != "1:1":
+            raise LocalImageUnavailable
+        frame = _render_container(bind, claim, PhotoRequest(subject, seed), container)
+        return raw_photo(frame)
+    request = BackgroundRequest(subject, VisualPalette(snapshot["theme"]), seed)
     if container is None:
         deadline = monotonic() + (auth.as_utc(claim["lease_until"]) - auth.utc_now()).total_seconds() - 2
         background = render_fake(request, active, deadline)
     else:
         background = _render_container(bind, claim, request, container)
-    composed = compose_creative(snapshot, claim["locale"], claim["ratio"], None, background=background)
-    if container is None or container.profile.mode != "gpu" or claim["ratio"] != "1:1":
-        return composed
-    # Keep the pinned compositor unchanged. A native-size square fits the 1 MiB video reference cap.
+    return compose_creative(snapshot, claim["locale"], claim["ratio"], None, background=background)
+
+
+def raw_photo(frame):
+    # Preserve the post-checker RGB frame exactly, without layout, tint or branding.
+    image = Image.frombytes("RGB", frame.size, frame.pixels)
+    if image.size != (512, 512) or image.convert("L").entropy() < 3:
+        raise InvalidImage
     output = BytesIO()
-    with Image.open(BytesIO(composed), formats=["PNG"]) as image:
-        image.resize(background.size, Image.Resampling.LANCZOS).save(output, "PNG")
+    image.save(output, "PNG")
+    with Image.open(BytesIO(output.getvalue()), formats=["PNG"]) as decoded:
+        if decoded.tobytes() != frame.pixels:
+            raise InvalidImage
     return output.getvalue()
 
 
@@ -693,7 +755,15 @@ def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _st
         checkpoint("before_render")
         duration = claim["duration_seconds"]
         metadata = {"mime_type": "image/png"}
-        if duration is None:
+        if source and source["brand_photo"]:
+            from app.creative_background import BackgroundFrame
+            with Image.open(BytesIO(media), formats=["PNG"]) as image:
+                if image.size != (512, 512) or image.mode != "RGB":
+                    raise InvalidImage
+                frame = BackgroundFrame(image.tobytes())
+            branded = compose_creative(snapshot, claim["locale"], "1:1", None, background=frame)
+            canonical, width, height = normalize(branded, "image/png")
+        elif duration is None:
             raw = (_render_local_image(bind, claim, snapshot, container) if claim["local_image_profile_digest"]
                    else render(snapshot, claim["locale"], claim["ratio"], media))
             canonical, width, height = normalize(raw, "image/png")
@@ -719,7 +789,7 @@ def process_one(bind, store: AssetStore, render=run_image, checkpoint=lambda _st
                 if (attempt is None or attempt["phase"] != "stopped" or attempt["container_id"] is None
                         or clock(db) >= auth.as_utc(attempt["deadline"])):
                     raise LocalImageUncertain
-            if duration is not None:
+            if duration is not None or source:
                 _job_source(db, claim)
                 auth.recheck_locked_session(db, claim["actor_id"], claim["session_id"])
             now = clock(db)

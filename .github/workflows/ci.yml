@@ -47,6 +47,10 @@ jobs:
             backend/constraints.txt
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt -c constraints.txt
+      - name: Rebuild and verify the Pillow ImageMath backport
+        run: |
+          python -IB scripts/pillow_backport.py linux "${RUNNER_TEMP}/pillow-build" --install
+          python -m pytest -q tests/test_pillow_backport.py
       - name: Check dependencies
         run: python -m pip check
       - name: Audit pinned Python dependencies
@@ -102,6 +106,7 @@ jobs:
             tests/test_auth.py tests/test_tenant_migration.py tests/test_tenant_authorization.py \
             tests/test_marketing_integration.py tests/test_account_lifecycle.py tests/test_generation_quota.py \
             tests/test_mail_outbox.py tests/test_pilot_recovery.py tests/test_pilot_observability.py tests/test_creative.py \
+            tests/test_browser_approval.py tests/test_creative_gpu.py \
             tests/browser_e2e.py tests/dev_setup_smoke.py
 
   frontend:

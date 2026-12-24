@@ -34,12 +34,27 @@ def _utc(value):
 def _message(data):
     if not re.fullmatch(r"[a-f0-9]{64}", OWNER_SHA256) or OWNER_SHA256 == "0" * 64:
         raise ValueError("Local MVP owner is not provisioned")
-    if (not isinstance(data, dict) or set(data) != FIELDS or data["scope"] != SCOPE
-            or data["cases"] != [browser.CASE, browser.VIDEO_CASE]
+    if not isinstance(data, dict):
+        raise ValueError("Invalid owner payload")
+    photo_case = data.get("cases") == [browser.CASE, browser.PHOTO_CASE]
+    if (set(data) != (FIELDS | {"photo"} if photo_case else FIELDS) or data["scope"] != SCOPE
+            or data["cases"] not in ([browser.CASE, browser.VIDEO_CASE], [browser.CASE, browser.PHOTO_CASE])
             or data["project_owner"] != {"identity": OWNER_SHA256, "decision": "accepted"}
             or data["origin"] != browser.ORIGIN or type(data["max_attempts"]) is not int
             or data["max_attempts"] != 1):
         raise ValueError("Invalid local MVP owner or scope")
+    if photo_case:
+        from app.providers.text import GenerationError
+        from app.services.provider_input import validate_provider_inputs
+
+        photo = data["photo"]
+        if not isinstance(photo, dict) or set(photo) != {"offer", "direction"}:
+            raise ValueError("Explicit reviewed photographic direction required")
+        browser.Product(**photo)
+        try:
+            validate_provider_inputs(photo)
+        except GenerationError:
+            raise ValueError("Invalid photographic direction") from None
     if (data["risk_review_sha256"] != risk_digest()
             or data["risk_acceptance"] != {risk: "accept-one-attempt" for risk in RISKS}):
         raise ValueError("Explicit local MVP residual risk decisions required")

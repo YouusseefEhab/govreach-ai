@@ -8,6 +8,7 @@ import sqlite3
 from time import time
 from uuid import UUID
 
+from app.product_photos import FIRST_PHOTO, Product
 from . import stage3e_approval as base
 from .bundle import _json, _regular
 
@@ -16,6 +17,7 @@ DOMAIN = b"marketpilot.browser.gpu.v1\n"
 SCOPE = "stage4b-disposable-https-owner-only"
 CASE = "one-english-square-draft"
 VIDEO_CASE = "one-approved-source-square-video-10s-en-or-ar-EG"
+PHOTO_CASE = "one-signed-photo-optional-approved-cpu-branding-v1"
 REVIEWERS: dict[str, str] = {}
 OWNERS: dict[str, str] = {}
 FIELDS = base.FIELDS | {"media_root", "media_id", "business_id", "campaign_id", "operator_id",
@@ -62,10 +64,15 @@ class BrowserGrant:
     ui_sha256: str
     plan: UUID
     request_nonce: UUID
+    photo: Product = FIRST_PHOTO
 
     @property
     def includes_video(self):
         return self.approval.cases == (CASE, VIDEO_CASE)
+
+    @property
+    def includes_branding(self):
+        return self.approval.cases == (CASE, PHOTO_CASE)
 
     def check(self):
         self.approval.assert_current()
@@ -106,7 +113,8 @@ def read_browser(path):
 def _bound_browser(path, raw, data, scope):
     """Shared resource checks after the selected policy authenticated the envelope."""
     ids = [data[k] for k in ("business_id", "operator_id", "plan_id", "request_nonce", "approval_id")]
-    if (data["scope"] != scope or data["cases"] not in ([CASE], [CASE, VIDEO_CASE]) or data["origin"] != ORIGIN
+    allowed = ([CASE], [CASE, VIDEO_CASE]) if scope == SCOPE else ([CASE, PHOTO_CASE], [CASE, VIDEO_CASE])
+    if (data["scope"] != scope or data["cases"] not in allowed or data["origin"] != ORIGIN
             or type(data["max_attempts"]) is not int or data["max_attempts"] != 1
             or type(data["campaign_id"]) is not int or not 0 < data["campaign_id"] < 2**31
             or not all(base._uuid(i) for i in ids) or len(set(ids)) != len(ids) or "0"*32 in ids):
@@ -116,7 +124,8 @@ def _bound_browser(path, raw, data, scope):
         raise ValueError("Browser assets or media identity changed")
     grant = BrowserGrant(approval, approval.root / "media", data["media_id"], UUID(data["business_id"]),
                          data["campaign_id"], UUID(data["operator_id"]), data["ui_sha256"],
-                         UUID(data["plan_id"]), UUID(data["request_nonce"]))
+                         UUID(data["plan_id"]), UUID(data["request_nonce"]),
+                         Product(**data["photo"]) if "photo" in data else FIRST_PHOTO)
     grant.check()
     return grant
 

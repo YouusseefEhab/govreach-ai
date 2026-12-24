@@ -31,7 +31,7 @@ else:
 PREFIX = "marketpilot-stage3b-"
 LABEL = "org.marketpilot.stage3b."
 ENTRYPOINT = ["/usr/local/bin/python", "-IB", "/opt/marketpilot/runtime.py"]
-OP_LIMITS = {Op.HELLO: 8, Op.PROBE: 8, Op.LOAD: 180, Op.INFER: 35, Op.STOP: 5}
+OP_LIMITS = {Op.HELLO: 8, Op.PROBE: 8, Op.LOAD: 180, Op.INFER: 35, Op.PHOTO: 35, Op.STOP: 5}
 
 
 class SandboxError(RuntimeError):

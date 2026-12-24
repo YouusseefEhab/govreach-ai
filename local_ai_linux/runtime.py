@@ -8,13 +8,13 @@ from time import perf_counter, sleep
 if __package__:
     from .boundary import prove_boundary
     from .bundle import verify_model
-    from .protocol import Failure, METRICS, Op, REQUEST, RGB_BYTES, RGB_SIZE, SECURITY, Request, receive, send, visual_prompt
+    from .protocol import Failure, METRICS, Op, PHOTO, REQUEST, RGB_BYTES, RGB_SIZE, SECURITY, Request, receive, send
 else:
     # -I excludes the script directory. Reintroduce only read-only application code.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from boundary import prove_boundary
     from bundle import verify_model
-    from protocol import Failure, METRICS, Op, REQUEST, RGB_BYTES, RGB_SIZE, SECURITY, Request, receive, send, visual_prompt
+    from protocol import Failure, METRICS, Op, PHOTO, REQUEST, RGB_BYTES, RGB_SIZE, SECURITY, Request, receive, send
 
 
 FAKE_MODES = frozenset({"fake", "fake-stall", "fake-crash", "fake-oom", "fake-cgroup-oom", "fake-checker", "fake-reject"})
@@ -133,7 +133,7 @@ class Diffusion:
     def memory(self):
         return cuda_memory(self.torch)
 
-    def generate(self, request):
+    def generate(self, direction, seed):
         torch = self.torch
         torch.cuda.reset_peak_memory_stats(0)
         peak = self.memory()[2]
@@ -144,11 +144,17 @@ class Diffusion:
             peak = max(peak, self.memory()[2])
             return values
 
-        positive, negative = visual_prompt(request)
+        # The reviewed product image adds this read-only module to /opt/marketpilot.
+        # Validate the bounded signed direction again inside the sandbox.
+        from product_photos import NEGATIVE, STEPS, validate_direction
+        positive, negative = validate_direction(direction), NEGATIVE
+        tokenizer = self.pipeline.tokenizer
+        if any(len(tokenizer(text, truncation=False).input_ids) > 77 for text in (positive, negative)):
+            raise Rejected(Failure.INFERENCE)
         with torch.inference_mode():
             result = self.pipeline(prompt=positive, negative_prompt=negative, width=512, height=512,
-                                   num_inference_steps=20, guidance_scale=7.5, num_images_per_prompt=1,
-                                   generator=torch.Generator(device="cpu").manual_seed(request.seed),
+                                   num_inference_steps=STEPS, guidance_scale=7.5, num_images_per_prompt=1,
+                                   generator=torch.Generator(device="cpu").manual_seed(seed),
                                    callback_on_step_end=sample)
         torch.cuda.synchronize()
         pixels = self.gate.pixels(result)
@@ -212,16 +218,25 @@ def serve(source, destination, mode):
         return 1
     send(destination, Op.READY, nonce, METRICS.pack(round((perf_counter() - start) * 1000), *resources))
     for index in range(21):
-        allowed = (Op.STOP,) if index == 20 else (Op.INFER, Op.STOP)
+        if mode == "gpu":
+            allowed = (Op.PHOTO, Op.STOP) if index == 0 else (Op.STOP,)
+        else:
+            allowed = (Op.STOP,) if index == 20 else (Op.INFER, Op.STOP)
         op, nonce, raw = receive(source, *allowed)
         if op is Op.STOP:
             send(destination, Op.STOP, nonce)
             return 0
         start = perf_counter()
         try:
-            request = Request(*REQUEST.unpack(raw))
-            request.pack()
-            pixels, resources = provider.generate(request) if provider else fake_generate(request, mode)
+            if op == Op.PHOTO:
+                seed, padded = PHOTO.unpack(raw)
+                if mode != "gpu" or provider is None or seed >= 2**63:
+                    raise Rejected(Failure.INFERENCE)
+                pixels, resources = provider.generate(padded.rstrip(b"\0").decode("ascii"), seed)
+            else:
+                request = Request(*REQUEST.unpack(raw))
+                request.pack()
+                pixels, resources = provider.generate(request) if provider else fake_generate(request, mode)
         except Rejected as error:
             send(destination, Op.ERROR, nonce, bytes([error.reason]))
             return 1

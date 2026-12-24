@@ -11,9 +11,10 @@ from uuid import UUID
 
 from app.creative_background import BackgroundFrame, VisualPalette, VisualSubject
 from app.creative_container_profile import ContainerProfile
+from app.product_photos import FIRST_PHOTO, PhotoRequest
 from app.creative_local_image import LocalImageCanceled, LocalImageFailed, LocalImageUncertain
 
-from .protocol import METRICS, Op, Request, SECURITY
+from .protocol import METRICS, Op, PHOTO, Request, SECURITY
 from .supervisor import LABEL, OP_LIMITS, Client, Docker, RuntimeCanceled, SandboxError, _spec_valid
 
 
@@ -89,7 +90,7 @@ class WorkerContainerAdapter:
 
         def receive(operation, reply, payload=b""):
             return client.exchange(operation, reply, payload, seconds=remaining(operation), cancel=cancel,
-                                   sent=sent if operation is Op.INFER else None)
+                                   sent=sent if operation in (Op.INFER, Op.PHOTO) else None)
 
         container = process = None
         try:
@@ -125,10 +126,22 @@ class WorkerContainerAdapter:
                         ):
                             raise SandboxError("Running GPU mapping or sandbox changed before load")
                     self._observe("sandbox", evidence)
+                    if mode == "gpu":
+                        if not isinstance(request, PhotoRequest):
+                            raise SandboxError("Reviewed product photo required")
+                        if request.subject != getattr(self, "approved_photo", FIRST_PHOTO):
+                            raise SandboxError("Unapproved product direction")
+                        operation = Op.PHOTO
+                        payload = PHOTO.pack(request.seed, request.subject.direction.encode("ascii"))
+                        self._observe("photo", (request.subject, request.seed))
+                    else:
+                        if isinstance(request, PhotoRequest):
+                            raise SandboxError("No simulated product photos")
+                        visual = Request(int(request.subject is VisualSubject.COFFEE),
+                                         int(request.palette is VisualPalette.AMBER), request.seed)
+                        operation, payload = Op.INFER, visual.pack()
                     self._observe("loaded", METRICS.unpack(receive(Op.LOAD, Op.READY)))
-                    visual = Request(int(request.subject is VisualSubject.COFFEE),
-                                     int(request.palette is VisualPalette.AMBER), request.seed)
-                    packet = receive(Op.INFER, Op.IMAGE, visual.pack())
+                    packet = receive(operation, Op.IMAGE, payload)
                     self._observe("image", METRICS.unpack_from(packet))
                     client.finish(seconds=remaining(Op.STOP), cancel=cancel)
                     if monotonic() >= deadline:

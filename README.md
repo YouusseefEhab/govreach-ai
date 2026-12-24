@@ -96,6 +96,8 @@ leaves existing accounts intact.
 Set-Location backend
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt -c constraints.txt
+.\.venv\Scripts\python.exe -IB scripts/pillow_backport.py windows "$env:TEMP\marketpilot-pillow-build" --install
+.\.venv\Scripts\python.exe -m pytest -q tests/test_pillow_backport.py
 .\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe -m alembic current
 .\.venv\Scripts\python.exe -m scripts.provision_local_owner
@@ -104,9 +106,13 @@ npm.cmd ci
 Set-Location ..
 ```
 
-Use the venv executable directly. This avoids a PowerShell activation-policy
-change. For Linux or macOS, use `python3.12 -m venv .venv` and
-`.venv/bin/python`.
+Use the venv executable directly. The temporary [Pillow ImageMath backport](local_ai_linux/STAGE3E-APPROVAL.md)
+requires x64 CPython 3.12.10, MSVC 14.50.35717 and Windows SDK 10.0.26100.0
+on Windows. Stop on any build, hash or test failure. On x86-64 Linux use
+CPython 3.12, `.venv/bin/python`, Docker and the `linux` build option.
+No macOS backport is verified. A plain install of the upstream requirements
+alone still contains the affected binary. Reapply and verify the backport
+after replacing Pillow. Keep pilot deployment disabled.
 
 ### Local HTTPS
 

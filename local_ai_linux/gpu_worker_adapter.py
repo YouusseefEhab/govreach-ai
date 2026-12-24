@@ -142,6 +142,11 @@ class GpuTestContainerAdapter(WorkerContainerAdapter):
         # Both operator scopes re-authenticate the signed host/GPU binding here.
         if self._assert_review() != device:
             raise SandboxError("Approved GPU changed during startup")
+        # Startup takes time. Recheck immediately before permitting model load.
+        try:
+            require_visual_gpu_idle()
+        except GenerationError:
+            raise SandboxError("Ollama unload not confirmed") from None
 
     @contextmanager
     def _execution(self, docker, nonce):

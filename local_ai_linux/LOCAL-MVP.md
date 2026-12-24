@@ -5,6 +5,16 @@ Windows laptop. Independent assessments remain advisory evidence in this mode.
 The normal browser policy still requires two signatures. Backend-only grants
 are separate. Normal application servers have no GPU route.
 
+**Product photo candidate on hold.** The prior 20-step image and its grants
+cannot authorize this build. Review the [candidate evidence](STAGE3E-APPROVAL.md)
+and obtain a clean hosted run before preparing a new single-use grant. The
+Qwen commit's dependency audit failed for Pillow 13.0.0
+([ImageMath advisory](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)).
+A pinned backport addresses the native arithmetic error in the specific
+reviewed wheels. The unpatched base remains flagged. Require matching binary
+hashes, passing regressions and the dependency gate before signing.
+Keep the real launch disabled while any required check is unresolved.
+
 ## Decisions before signing
 
 Read [the restricted-scan assessment and host evidence](STAGE3E-APPROVAL.md)
@@ -49,13 +59,22 @@ and different values fail closed. This document records no personal decision.
    `local_mvp.risk_digest()` (UTF-8 with LF). Add `issued_at` in the same UTC
    seconds format as `expires_at`. Validity is at most 3600 seconds from issue,
    wall time 61–900 seconds including 60 seconds reserved for cleanup.
-3. Scope is exactly one attempt, with both ordered cases
-   `["one-english-square-draft","one-approved-source-square-video-10s-en-or-ar-EG"]`.
-   Verify profile `b7bf508b9a07f130cb33705c03559faecd95443ee3a3e58f0eaa4daa32a7f9c1`,
+3. For the product photograph use exactly one attempt with ordered cases
+   `["one-english-square-draft","one-signed-photo-optional-approved-cpu-branding-v1"]`.
+   Verify profile `0a708767a9df7e8f17bd8c3cf9928865b5cbb2a7a1c2927664ae75f06ed98e79`,
    image, model manifest and wheel lock against the evidence. SD 1.5, FP16,
-   512 square, 20 steps and mandatory checker are fixed by the profile.
-   No reference upload. The only follow-up is a ten-second CPU video using
-   the manually approved image, with separate manual video review.
+   512 square, batch one, 28 steps, guidance 7.5 and mandatory checker are
+   fixed by the profile. From backend run
+   `python -B -m scripts.prepare_product_photo` for the first proposal.
+   Qwen is constrained to the owner's exact wording for this first example.
+   For a different synthetic brief, pass `--stdin` with one JSON object
+   containing business, product, objective and style. Review the returned
+   English direction and negative prompt in `backend/app/product_photos.py`.
+   Add exactly the returned object under the signed payload's `photo`
+   field (keys `offer` and `direction`). Reject unsafe, unfaithful or
+   sensitive proposals. The proposal itself grants no authority. Use a
+   fresh root, IDs and nonce. No reference upload or video.
+   The separate video scope cannot be combined with CPU branding.
 4. Use a trusted clean checkout and the same Python environment as the
    browser runbook. Inspect the entire payload and confirm all live bindings.
    Generate the message with `python -B -m local_ai_linux.browser_run signing-bytes --local-mvp --payload PAYLOAD --out MESSAGE`.
@@ -67,8 +86,14 @@ and different values fail closed. This document records no personal decision.
    before and after staging the verified model. Never rely on the signing
    command alone. Only after both checks and genuine authorization use
    `python -B -m local_ai_linux.browser_run run --local-mvp --review ENVELOPE --model VERIFIED_MODEL`.
-   Follow browser handoff step 8. Save the authenticated PNG and MP4 before
-   the final decision closes the session. No automatic approval or replay.
+   In the private browser use the seeded plan, English, square, no reference.
+   Submit one image. Inspect the authenticated raw PNG and check its hash
+   against private `raw-photo.json`. Reject if the subject, photographic
+   quality or safety is unsatisfactory. Only after manual approval submit
+   one more square image on that same plan for CPU-only composition.
+   Check `branded-photo.json`, save both private PNGs before the final
+   decision closes the session, and review the branded draft separately.
+   Never copy private evidence into Git. No automatic approval or replay.
    A failed launch consumes the attempt. Preserve uncertain holds and use
    the existing reconciliation procedure. Remove the anchor by reviewed
    commit after the demonstration. Never reuse the signed resources.

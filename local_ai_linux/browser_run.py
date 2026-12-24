@@ -10,6 +10,7 @@ import sys
 from time import monotonic, time
 
 from app.core.security import hash_password
+from scripts.pillow_backport import verify_installed
 from scripts.isolated_database import TEST_URL_ENV, test_database_url
 
 from . import local_mvp, stage3e_approval as base
@@ -30,6 +31,7 @@ def target(grant):
 
 
 def verify(path, *, owner_only=False):
+    verify_installed()
     grant = local_mvp.read_local_mvp(path) if owner_only else read_browser(path)
     base.assert_unused(grant.approval)
     if any(grant.media.iterdir()):

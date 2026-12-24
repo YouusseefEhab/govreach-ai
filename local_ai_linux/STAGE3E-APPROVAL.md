@@ -9,10 +9,85 @@ accepts a grant from the other. The evidence below remains advisory for the MVP.
 the candidate and the proposed bounded test. The reviewer must supply their
 own approval record. The current application and demo have no real GPU route.
 
-## Stage 4B.3 candidate — BLOCKED, NON-AUTHORIZING
+## Product photo candidate ? review evidence only
+
+The 20-step parent and its grants are historical. The new image uses the
+same SD 1.5 revision, 15 verified model files including the safety checker,
+and base wheel inventory. One new layer replaces three application sources
+and the Linux Pillow native math module, wheel build metadata and RECORD.
+The pinned CUDA, codec and model payloads are inherited. The base lock alone
+does not attest to the backport. Verify the complete derived image ID too.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Profile | `0a708767a9df7e8f17bd8c3cf9928865b5cbb2a7a1c2927664ae75f06ed98e79` |
+| Image | `sha256:76e88d9655a43e1066e97bfb4822660ac5238c6e28b087966148f4947e1ba5a3` |
+| Added layer, uncompressed | `bb19c4ed28c9ae96aad62777523d7e2f3d7672547779cc8610f789d3eae639a7` |
+| Photo policy, negative prompt and steps | `1664e2c9e5ac12d370b6bcb03a9f27541634501cf15ed10895f7b5841c10df46` |
+| Windows backport wheel | `159803db7910d081132da1abf9feb8fa2b6fed8012eedf0659c0d063457d9873` |
+| Linux backport wheel | `2aafa1016a6652f0a68d6e5a49ccc2e86c799bc874394e5bd40ad5eee0b75379` |
+
+### Reproduce the review without GPU execution
+
+From the root on Windows with Docker already running, use an empty private
+build directory. No model, credentials, signing material or GPU are needed.
+
+```powershell
+$build = Join-Path $env:TEMP ('mp-pillow-' + [guid]::NewGuid().ToString('N'))
+$python = (Resolve-Path backend\.venv\Scripts\python.exe).Path
+& $python -IB backend/scripts/pillow_backport.py windows $build
+& $python -IB backend/scripts/pillow_backport.py linux $build
+& $python -B -m local_ai_linux.build_photos $build --verify sha256:76e88d9655a43e1066e97bfb4822660ac5238c6e28b087966148f4947e1ba5a3
+```
+
+Verify every exit code. The last command checks the parent's ordered layers,
+identical configuration and six exact files using a stopped container.
+Omitting `--verify` creates a separate candidate from the pinned local
+parent and requires fresh identity review. The historical Dockerfile alone
+does not produce the reviewed candidate.
+
+The [upstream advisory](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9)
+identifies 13.1.0. PyPI supplied only 13.0.0 on December 24. Backport the
+[verified arithmetic change](https://github.com/python-pillow/Pillow/commit/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08)
+onto the 13.0.0 sdist. This avoids importing unrelated C changes.
+`scripts/pillow_backport.py` pins source, upstream wheels, corrected C
+source, compiler inputs, native outputs and derived wheels. Two builds
+matched byte for byte per target on the review host. Both corrected modules
+passed the signed-integer division and remainder regressions. Use only the
+attested builds. The 13.0.0 release remains affected and version scanners
+will report it. Do not ignore the finding or infer clearance of any other
+installation, production image or historical layer. Repeat review when
+official wheels become available.
+
+The CPU probe with no GPU or model checked the candidate's native module
+before applying the CPU-only Landlock policy, which denies dependency access.
+It observed three seccomp filters, AppArmor inactive and Landlock ABI 7.
+The real worker must independently pass its GPU boundary before model load.
+The signed workflow checks Ollama is idle both under its host hold and again
+before loading SD. CPU checks do not demonstrate CUDA, checker execution,
+GPU cleanup or photo quality. No fresh full-image vulnerability scan was
+performed. Retain the parent findings below for risk review.
+
+### Scope and provenance
+
+One new fixed-length operation carries a server-derived seed and at most 350
+ASCII bytes of reviewed English visual direction. No business identifiers,
+campaign fields, credentials or uploaded media are passed alongside it.
+A changed direction fails signature or dispatch binding. The boundary rejects
+bad lengths, product mismatches, invalid text and tokenizer truncation.
+Filtering cannot prove that arbitrary prose is factual, safe or non-sensitive.
+Review synthetic inputs manually. There is no predefined product catalog.
+Only the photo scope permits this owner-defined direction. See
+[LOCAL-MVP.md](LOCAL-MVP.md) for the exact procedure.
+A successful checked RGB frame becomes a lossless private PNG. Validate the
+digest and view the raw photo before approval. A distinct opt-in CPU request
+can create a separate branded draft only after approval. Preserve the
+original and both provenance documents. No automatic retry or publishing.
+
+## Historical Stage 4B.3 candidate — BLOCKED, NON-AUTHORIZING
 
 Built on 2026-12-16, rescanned on 2026-12-18, reviewed on 2026-12-20. The following
-IDs supersede the old hardware candidate for **all new** decisions. The historical
+IDs document the parent of the photo build. The historical
 Stage 3E and 4B.2 evidence below does not clear this build. Never carry a signature
 forward. Stage 4B.2 commit `6933bb9ab3542ebc00078d2bc3d72e15033e8cc1` predates
 the new profile. Bind a future clean, reviewed, CI-passing commit including the

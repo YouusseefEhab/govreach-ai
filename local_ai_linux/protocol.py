@@ -9,6 +9,7 @@ RGB_SIZE = (512, 512)
 RGB_BYTES = 512 * 512 * 3
 HEADER = struct.Struct("!4sBB16sI")
 REQUEST = struct.Struct("!BBQ")
+PHOTO = struct.Struct("!Q350s")
 METRICS = struct.Struct("!4Q")  # ms, allocated VRAM, reserved VRAM, sampled total device usage
 SECURITY = struct.Struct("!BBB")  # seccomp filter count, AppArmor confined flag, Landlock ABI
 MAX_SEED = (1 << 63) - 1
@@ -25,6 +26,7 @@ class Op(IntEnum):
     STOP = 8
     HELLO = 9
     BOOTED = 10
+    PHOTO = 11
 
 
 class Failure(IntEnum):
@@ -38,7 +40,7 @@ class Failure(IntEnum):
 
 SIZES = {
     Op.PROBE: 0, Op.PROVED: SECURITY.size, Op.LOAD: 0, Op.READY: METRICS.size,
-    Op.INFER: REQUEST.size, Op.IMAGE: METRICS.size + RGB_BYTES,
+    Op.INFER: REQUEST.size, Op.PHOTO: PHOTO.size, Op.IMAGE: METRICS.size + RGB_BYTES,
     Op.ERROR: 1, Op.STOP: 0, Op.HELLO: 0, Op.BOOTED: 0,
 }
 
@@ -56,6 +58,7 @@ class Request:
     def pack(self):
         if (type(self.subject) is not int or self.subject not in (0, 1)
                 or type(self.palette) is not int or self.palette not in (0, 1)
+                or (self.subject >= 16 and self.palette != 0)
                 or type(self.seed) is not int or not 0 <= self.seed <= MAX_SEED):
             raise ProtocolError("Invalid visual category or seed")
         return REQUEST.pack(self.subject, self.palette, self.seed)

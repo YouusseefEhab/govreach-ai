@@ -78,7 +78,11 @@ def prevent_live_external_calls(monkeypatch, request):
     monkeypatch.setattr(smtplib, "SMTP_SSL", blocked)
     local_test = (request.node.path.name == "test_ollama.py" and request.node.originalname == "test_local_campaign"
                   and os.environ.get("MARKETPILOT_TEST_OLLAMA") == "1")
-    if not local_test and not request.node.get_closest_marker("stage3e_hardware"):
+    if not local_test and (request.node.get_closest_marker("stage3e_hardware")
+                           or request.node.path.name == "browser_gpu_case.py"):
+        # The guarded worker must check /api/ps under the GPU hold. It cannot generate text.
+        monkeypatch.setattr(ollama.OllamaTextProvider, "_exchange", blocked)
+    elif not local_test:
         monkeypatch.setattr(ollama, "_client", blocked)
         monkeypatch.setattr(ollama, "_loopback_only", blocked)
 
